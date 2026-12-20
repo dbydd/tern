@@ -17,6 +17,8 @@
 //! extensions and subprocesses lands in the running cell.
 
 #[cfg(desktop)]
+mod jupyter;
+#[cfg(desktop)]
 mod package;
 #[cfg(desktop)]
 mod process;
@@ -25,6 +27,8 @@ mod wire;
 
 use std::{collections::HashMap, path::PathBuf};
 
+#[cfg(desktop)]
+pub use jupyter::{JupyterKernel, JupyterSpec, restart_remote};
 #[cfg(desktop)]
 pub use process::{Kernel, Process};
 use serde::{Deserialize, Serialize};
@@ -74,6 +78,204 @@ pub struct Spec {
 	pub runtime:       PathBuf,
 	/// The default figure format.
 	pub figure_format: FigureFormat,
+}
+
+/// A sanitized remote Jupyter Server target (never stores auth tokens).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize)]
+pub struct JupyterTarget {
+	/// Base HTTP(S) URL of the Jupyter Server, without `?token=...` or trailing
+	/// slash.
+	url:         String,
+	/// Optional kernelspec name (e.g. `"python3"`); `None` uses the server
+	/// default.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	kernel_name: Option<String>,
+	/// Optional existing kernel id on the server to attach to instead of
+	/// creating a new one.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	kernel_id:   Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RawJupyterTarget {
+	url:         String,
+	#[serde(default)]
+	kernel_name: Option<String>,
+	#[serde(default)]
+	kernel_id:   Option<String>,
+}
+
+impl<'de> Deserialize<'de> for JupyterTarget {
+	fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+	where
+		D: serde::Deserializer<'de>,
+	{
+		let raw = RawJupyterTarget::deserialize(deserializer)?;
+		let (target, _token) = Self::parse(&raw.url).map_err(serde::de::Error::custom)?;
+		target
+			.with_kernel(raw.kernel_name, raw.kernel_id)
+			.map_err(serde::de::Error::custom)
+	}
+}
+
+impl JupyterTarget {
+	/// Parses a user-supplied Jupyter Server URL, separating any `?token=...`
+	/// secret from the sanitized target.
+	///
+	/// Strips query parameters, fragments, trailing slashes, and browser UI or
+	/// REST API suffixes (`/lab`, `/lab/...`, `/tree`, `/tree/...`,
+	/// `/notebooks/...`, `/api/...`) while preserving custom base prefixes such
+	/// as `/user/alice` or `/jupyter`.
+	///
+	/// # Errors
+	/// Returns an error message (never containing the input's credentials,
+	/// query string, or token) if the URL is empty, malformed, contains embedded
+	/// credentials, uses a scheme other than `http` or `https`, or lacks a
+	/// host.
+	pub fn parse(raw: &str) -> Result<(Self, Option<String>), String> {
+		let trimmed = raw.trim();
+		if trimmed.is_empty() {
+			return Err("Jupyter Server URL is empty".to_owned());
+		}
+		let mut parsed =
+			url::Url::parse(trimmed).map_err(|_| "invalid Jupyter Server URL".to_owned())?;
+		if !matches!(parsed.scheme(), "http" | "https") {
+			return Err(format!(
+				"unsupported Jupyter Server URL scheme {:?}; expected http or https",
+				parsed.scheme()
+			));
+		}
+		if !parsed.username().is_empty() || parsed.password().is_some() {
+			return Err("Jupyter Server URL must not include embedded credentials".to_owned());
+		}
+		if parsed.host_str().is_none_or(str::is_empty) {
+			return Err("Jupyter Server URL must include a host".to_owned());
+		}
+		let token = parsed
+			.query_pairs()
+			.find(|(key, _)| key == "token")
+			.map(|(_, value)| value.into_owned())
+			.filter(|value| !value.is_empty());
+		parsed.set_query(None);
+		parsed.set_fragment(None);
+		let segments: Vec<&str> = parsed
+			.path()
+			.split('/')
+			.filter(|segment| !segment.is_empty())
+			.collect();
+		let cut = segments.iter().enumerate().position(|(i, segment)| {
+			let is_user_name = i > 0 && segments[i - 1] == "user";
+			!is_user_name && matches!(*segment, "lab" | "tree" | "notebooks" | "api")
+		});
+		let base_segments = cut.map_or(segments.as_slice(), |index| &segments[..index]);
+		let base_path = if base_segments.is_empty() {
+			String::new()
+		} else {
+			format!("/{}", base_segments.join("/"))
+		};
+		parsed.set_path(&base_path);
+		let url = parsed.as_str().trim_end_matches('/').to_owned();
+		Ok((Self { url, kernel_name: None, kernel_id: None }, token))
+	}
+
+	/// Canonical base URL of the Jupyter Server, without query parameters or
+	/// trailing slash.
+	pub fn url(&self) -> &str {
+		&self.url
+	}
+
+	/// Optional kernelspec name (e.g. `"python3"`).
+	pub fn kernel_name(&self) -> Option<&str> {
+		self.kernel_name.as_deref()
+	}
+
+	/// Optional existing kernel id on the server to attach to.
+	pub fn kernel_id(&self) -> Option<&str> {
+		self.kernel_id.as_deref()
+	}
+
+	/// Whether this target attaches to an existing remote kernel id rather
+	/// than starting a new owned kernel.
+	pub const fn is_attached(&self) -> bool {
+		self.kernel_id.is_some()
+	}
+
+	/// Sets either a kernelspec name (for creating a new kernel) or an
+	/// existing kernel id (for attaching to a running kernel).
+	///
+	/// # Errors
+	/// Returns an error if both `kernel_name` and `kernel_id` are specified,
+	/// or if either value is empty, contains whitespace or control characters,
+	/// or `kernel_id` is `.`, `..`, contains `..`, or contains characters
+	/// outside ASCII `[A-Za-z0-9._-]`.
+	pub fn with_kernel(
+		mut self,
+		kernel_name: Option<String>,
+		kernel_id: Option<String>,
+	) -> Result<Self, String> {
+		if kernel_name.is_some() && kernel_id.is_some() {
+			return Err("cannot specify both kernel_id and kernel_name".to_owned());
+		}
+		if let Some(ref name) = kernel_name {
+			validate_kernel_name_str(name)?;
+		}
+		if let Some(ref id) = kernel_id {
+			validate_kernel_id_str(id)?;
+		}
+		self.kernel_name = kernel_name;
+		self.kernel_id = kernel_id;
+		Ok(self)
+	}
+
+	/// Concise label for toolbar chips (e.g. `localhost:8888` or `example.com ·
+	/// python3`).
+	pub fn display_label(&self) -> String {
+		let host_port = url::Url::parse(&self.url).ok().map_or_else(
+			|| self.url.clone(),
+			|parsed| {
+				let host = parsed.host_str().unwrap_or(&self.url);
+				match parsed.port() {
+					Some(port) => format!("{host}:{port}"),
+					None => host.to_owned(),
+				}
+			},
+		);
+		match self.kernel_name.as_deref().filter(|name| !name.is_empty()) {
+			Some(name) => format!("{host_port} · {name}"),
+			None => host_port,
+		}
+	}
+
+	/// Deterministic keychain account key (`jupyter.<16-hex-chars>`) derived
+	/// from the base URL.
+	pub fn secret_key(&self) -> String {
+		format!("jupyter.{:016x}", stencil_hash::stable_hash(self.url.as_bytes()))
+	}
+}
+
+pub(crate) fn validate_kernel_id_str(kernel_id: &str) -> Result<(), String> {
+	if kernel_id.is_empty()
+		|| kernel_id == "."
+		|| kernel_id == ".."
+		|| kernel_id.contains("..")
+		|| !kernel_id
+			.bytes()
+			.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+	{
+		return Err("invalid kernel id".to_owned());
+	}
+	Ok(())
+}
+
+fn validate_kernel_name_str(kernel_name: &str) -> Result<(), String> {
+	if kernel_name.is_empty()
+		|| kernel_name
+			.chars()
+			.any(|ch| ch.is_whitespace() || ch.is_control())
+	{
+		return Err("invalid kernel name".to_owned());
+	}
+	Ok(())
 }
 
 /// Options of one execute request (Jupyter's `execute_request` fields).
@@ -325,6 +527,13 @@ pub enum Error {
 		/// What went wrong.
 		message: String,
 	},
+	/// Connecting to or communicating with a remote Jupyter kernel failed.
+	Remote {
+		/// The sanitized server URL (never contains a token).
+		url:     String,
+		/// What went wrong (never contains a token).
+		message: String,
+	},
 }
 
 impl std::fmt::Display for Error {
@@ -345,6 +554,7 @@ impl std::fmt::Display for Error {
 				python = python.display().to_string(),
 				message = message
 			)),
+			Self::Remote { url, message } => write!(f, "Jupyter kernel at {url}: {message}"),
 		}
 	}
 }
@@ -419,12 +629,13 @@ pub enum Request {
 /// derived status and answers to requests made after the kernel died.
 #[derive(Debug)]
 pub struct Driver {
-	next:    RequestId,
-	status:  Status,
-	info:    Option<Info>,
-	pending: HashMap<RequestId, Kind>,
+	next:          RequestId,
+	status:        Status,
+	remote_status: Option<Status>,
+	info:          Option<Info>,
+	pending:       HashMap<RequestId, Kind>,
 	/// Events the driver made up itself (status changes, answers while dead).
-	local:   Vec<Event>,
+	local:         Vec<Event>,
 }
 
 impl Default for Driver {
@@ -437,11 +648,12 @@ impl Driver {
 	/// A driver for a kernel that is starting.
 	pub fn new() -> Self {
 		Self {
-			next:    1,
-			status:  Status::Starting,
-			info:    None,
-			pending: HashMap::new(),
-			local:   Vec::new(),
+			next:          1,
+			status:        Status::Starting,
+			remote_status: None,
+			info:          None,
+			pending:       HashMap::new(),
+			local:         Vec::new(),
 		}
 	}
 
@@ -453,6 +665,7 @@ impl Driver {
 		let mut driver = Self {
 			next: seen + 1,
 			status: Status::Starting,
+			remote_status: None,
 			info,
 			pending: pending.into_iter().collect(),
 			local: Vec::new(),
@@ -511,8 +724,8 @@ impl Driver {
 		(id, self.live(id, Kind::Variables, || Request::Variables { id }))
 	}
 
-	/// Raw events in (never [`Event::Status`]), in order; the events with
-	/// [`Event::Status`] changes in between and the driver's own answers out.
+	/// Raw events in, in order; the events with [`Event::Status`] changes in
+	/// between and the driver's own answers out.
 	pub fn take(&mut self, raw: Vec<Event>) -> Vec<Event> {
 		let mut out = std::mem::take(&mut self.local);
 		for event in raw {
@@ -520,11 +733,55 @@ impl Driver {
 				Event::Ready(info) => {
 					self.info = Some(info.clone());
 					out.push(event);
-					self.status = Status::Idle;
-					let before = out.len();
-					self.refresh(&mut out);
-					if out.len() == before {
-						out.push(Event::Status(Status::Idle));
+					if self.remote_status == Some(Status::Busy) {
+						if self.status != Status::Busy {
+							self.status = Status::Busy;
+							out.push(Event::Status(Status::Busy));
+						}
+					} else {
+						let prev = self.status;
+						self.status = Status::Idle;
+						let before = out.len();
+						self.refresh(&mut out);
+						if out.len() == before && prev != Status::Idle {
+							out.push(Event::Status(Status::Idle));
+						}
+					}
+				},
+				Event::Status(status) => {
+					let status = *status;
+					if self.info.is_none() && status == Status::Idle {
+						continue;
+					}
+					if self.status != Status::Dead {
+						self.remote_status = Some(status);
+						match status {
+							Status::Starting => {
+								if self.status != Status::Starting {
+									self.status = Status::Starting;
+									out.push(event);
+								}
+							},
+							Status::Dead => {
+								if self.status != Status::Dead {
+									self.status = Status::Dead;
+									out.push(event);
+								}
+							},
+							Status::Idle | Status::Busy => {
+								if self.status == Status::Starting {
+									let effective = if self.pending.values().any(|k| *k != Kind::Variables) {
+										Status::Busy
+									} else {
+										status
+									};
+									self.status = effective;
+									out.push(Event::Status(effective));
+								} else {
+									self.refresh(&mut out);
+								}
+							},
+						}
 					}
 				},
 				Event::Done { request, .. }
@@ -590,12 +847,14 @@ impl Driver {
 		}
 	}
 
-	/// Busy while executes, completions or inspections are outstanding.
+	/// Busy while executes, completions, inspections or remote status are
+	/// busy.
 	fn refresh(&mut self, out: &mut Vec<Event>) {
 		if !matches!(self.status, Status::Idle | Status::Busy) {
 			return;
 		}
-		let busy = self.pending.values().any(|kind| *kind != Kind::Variables);
+		let busy = self.pending.values().any(|kind| *kind != Kind::Variables)
+			|| self.remote_status == Some(Status::Busy);
 		let status = if busy { Status::Busy } else { Status::Idle };
 		if status != self.status {
 			self.status = status;
@@ -669,6 +928,19 @@ mod tests {
 	fn round_trip<T: Serialize + DeserializeOwned + PartialEq + std::fmt::Debug>(value: &T) {
 		let text = serde_json::to_string(value).unwrap();
 		assert_eq!(&serde_json::from_str::<T>(&text).unwrap(), value, "{text}");
+	}
+
+	#[test]
+	fn driver_ignores_idle_before_ready() {
+		let mut driver = Driver::new();
+		assert_eq!(driver.status(), Status::Starting);
+		assert_eq!(driver.take(vec![Event::Status(Status::Idle)]), Vec::new());
+		assert_eq!(driver.status(), Status::Starting);
+		assert_eq!(driver.take(vec![Event::Ready(info())]), vec![
+			Event::Ready(info()),
+			Event::Status(Status::Idle)
+		]);
+		assert_eq!(driver.status(), Status::Idle);
 	}
 
 	#[test]
