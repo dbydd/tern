@@ -306,25 +306,87 @@ pub fn poll(session: &mut Session) -> bool {
 	changed
 }
 
-/// Queues or submits exactly once; concurrent pending prompts never
-/// overwrite.
+/// Admission result for inserting a message into an agent pane's session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InsertStatus {
+	/// Submitted immediately to the pane's live surface or PTY.
+	Accepted,
+	/// Held in Tern's single-slot pane queue until the agent is ready.
+	Queued,
+	/// Refused because the pane already holds a pending prompt.
+	Busy,
+	/// Refused because the pane is gone or its agent program has exited.
+	Exited,
+}
+
+impl InsertStatus {
+	/// Wire name exposed to plugins (`accepted`, `queued`, `busy`, `exited`).
+	pub const fn as_str(self) -> &'static str {
+		match self {
+			Self::Accepted => "accepted",
+			Self::Queued => "queued",
+			Self::Busy => "busy",
+			Self::Exited => "exited",
+		}
+	}
+}
+
+/// How an [`InsertStatus::Accepted`] message was handed to the pane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InsertTransport {
+	/// Delivered over the native TSP `send` surface event.
+	Native,
+	/// Typed into the pane's PTY input stream.
+	Pty,
+}
+
+impl InsertTransport {
+	/// Wire name exposed to plugins (`native` or `pty`).
+	pub const fn as_str(self) -> &'static str {
+		match self {
+			Self::Native => "native",
+			Self::Pty => "pty",
+		}
+	}
+}
+
+/// Structured admission outcome returned by [`insert`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InsertOutcome {
+	/// Admission status (`accepted`, `queued`, `busy`, or `exited`).
+	pub status:    InsertStatus,
+	/// Delivery transport used when [`Self::status`] is [`InsertStatus::Accepted`].
+	pub transport: Option<InsertTransport>,
+	/// Human-readable refusal reason when [`Self::status`] is `busy` or `exited`.
+	pub error:     Option<String>,
+}
+
+/// Inserts `prompt` into agent pane `id`, returning a structured admission
+/// status (`accepted`, `queued`, `busy`, or `exited`) without overwriting a
+/// pending prompt.
 ///
 /// # Errors
 ///
-/// A blank prompt, an agent gone, exited or failing, or one with a prompt
-/// pending.
-pub fn submit(app: &mut Tern, id: u64, prompt: &str) -> Result<(), String> {
+/// A blank prompt, a failing pending delivery, or an unsupported chat surface.
+pub fn insert(app: &mut Tern, id: u64, prompt: &str, carly: bool) -> Result<InsertOutcome, String> {
 	if prompt.trim().is_empty() {
 		return Err(
 			stencil_i18n::tr!("cli.plugins_ops_agents.agent_prompt_must_not_be_blank").into_owned(),
 		);
 	}
-	let pane = app
-		.session
-		.pane_mut(id)
-		.ok_or_else(|| stencil_i18n::tr!("cli.plugins_ops_agents.agent_gone").into_owned())?;
+	let Some(pane) = app.session.pane_mut(id) else {
+		return Ok(InsertOutcome {
+			status:    InsertStatus::Exited,
+			transport: None,
+			error:     Some(stencil_i18n::tr!("cli.plugins_ops_agents.agent_gone").into_owned()),
+		});
+	};
 	if exited(pane) {
-		return Err(stencil_i18n::tr!("cli.plugins_ops_agents.agent_has_exited").into_owned());
+		return Ok(InsertOutcome {
+			status:    InsertStatus::Exited,
+			transport: None,
+			error:     Some(stencil_i18n::tr!("cli.plugins_ops_agents.agent_has_exited").into_owned()),
+		});
 	}
 	if let Some(error) = &pane.agent.error {
 		if pane.agent.prompt.is_some() {
@@ -334,19 +396,48 @@ pub fn submit(app: &mut Tern, id: u64, prompt: &str) -> Result<(), String> {
 		pane.agent.error = None;
 	}
 	if pane.agent.prompt.is_some() || pane.agent.pending {
-		return Err(
-			stencil_i18n::tr!("cli.plugins_ops_agents.agent_already_has_a_pending_prompt")
-				.into_owned(),
-		);
+		return Ok(InsertOutcome {
+			status:    InsertStatus::Busy,
+			transport: None,
+			error:     Some(
+				stencil_i18n::tr!("cli.plugins_ops_agents.agent_already_has_a_pending_prompt")
+					.into_owned(),
+			),
+		});
 	}
-	if let Some(delivery) = ready(pane, prompt)? {
+	let outcome = if let Some(delivery) = ready(pane, prompt)? {
+		let transport = match delivery {
+			Delivery::Native(_) => InsertTransport::Native,
+			Delivery::Pty => InsertTransport::Pty,
+		};
 		type_prompt(pane, prompt, delivery);
+		InsertOutcome { status: InsertStatus::Accepted, transport: Some(transport), error: None }
 	} else {
 		pane.agent.prompt = Some(prompt.to_owned());
 		pane.agent.pending = true;
 		app.session.wake_pane(id);
+		InsertOutcome { status: InsertStatus::Queued, transport: None, error: None }
+	};
+	if carly && let Some(pane) = app.session.pane_mut(id) {
+		pane.agent.carly_turn = true;
 	}
-	Ok(())
+	Ok(outcome)
+}
+
+/// Queues or submits exactly once; concurrent pending prompts never
+/// overwrite.
+///
+/// # Errors
+///
+/// A blank prompt, an agent gone, exited or failing, or one with a prompt
+/// pending.
+pub fn submit(app: &mut Tern, id: u64, prompt: &str) -> Result<(), String> {
+	match insert(app, id, prompt, false)? {
+		InsertOutcome { status: InsertStatus::Accepted | InsertStatus::Queued, .. } => Ok(()),
+		InsertOutcome { error, .. } => Err(error.unwrap_or_else(|| {
+			stencil_i18n::tr!("cli.plugins_ops_agents.agent_gone").into_owned()
+		})),
+	}
 }
 
 /// Prompts agent `id` ([`submit`]); `carly` marks Carly's turn
@@ -356,11 +447,12 @@ pub fn submit(app: &mut Tern, id: u64, prompt: &str) -> Result<(), String> {
 ///
 /// As [`submit`].
 pub fn ask(app: &mut Tern, id: u64, prompt: &str, carly: bool) -> Result<(), String> {
-	submit(app, id, prompt)?;
-	if carly && let Some(pane) = app.session.pane_mut(id) {
-		pane.agent.carly_turn = true;
+	match insert(app, id, prompt, carly)? {
+		InsertOutcome { status: InsertStatus::Accepted | InsertStatus::Queued, .. } => Ok(()),
+		InsertOutcome { error, .. } => Err(error.unwrap_or_else(|| {
+			stencil_i18n::tr!("cli.plugins_ops_agents.agent_gone").into_owned()
+		})),
 	}
-	Ok(())
 }
 
 /// Shared delivery path for initial prompts and subsequent conversation asks.
@@ -404,6 +496,7 @@ pub fn pane_info(app: &Tern, pane: &Pane) -> Json {
 	value["host"] = json!(hosts::host_of(pane.id));
 	value["session"] = json!(app.session.pane_space(pane.id));
 	value["alive"] = json!(pane.alive());
+	value["pid"] = json!(pane.term.as_ref().and_then(stencil_term::Terminal::child_pid));
 	value["agent_command"] = json!(pane.agent.command);
 	value["progress"] = pane.progress().as_ref().map_or(
 		Json::Null,

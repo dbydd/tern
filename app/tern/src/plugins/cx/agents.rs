@@ -217,6 +217,38 @@ fn resolve(app: &Tern, spec: Value) -> mlua::Result<u64> {
 	Ok(id)
 }
 
+/// Resolves `spec` for `cx.agents:insert`, returning `Ok(None)` when a valid
+/// pane spec no longer exists so callers get a typed `exited` outcome.
+fn resolve_for_insert(app: &Tern, spec: Value) -> mlua::Result<Option<u64>> {
+	let id = match spec {
+		Value::Integer(id) if id >= 0 => Some(app_id(id)),
+		Value::Number(id)
+			if id.is_finite() && id >= 0.0 && id.fract() == 0.0 && id <= (1u64 << 53) as f64 =>
+		{
+			Some(app_id(id as i64))
+		},
+		Value::String(spec) => resolve_spec(&app.session, &spec.to_str()?),
+		Value::UserData(agent) if agent.is::<Agent>() => Some(agent.borrow::<Agent>()?.pane),
+		_ => {
+			return Err(mlua::Error::runtime(
+				stencil_i18n::tr!("cli.plugins_cx_agents.agent_must_be_a_pane_id_resolve").into_owned(),
+			));
+		},
+	};
+	let Some(id) = id else {
+		return Ok(None);
+	};
+	let Some(pane) = app.session.pane(id) else {
+		return Ok(None);
+	};
+	if !pane.is_agent() {
+		return Err(mlua::Error::runtime(
+			stencil_i18n::tr!("cli.plugins_cx_agents.pane_runs_no_agent").into_owned(),
+		));
+	}
+	Ok(Some(id))
+}
+
 impl UserData for AgentsCx<'_> {
 	fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
 		methods.add_method("list", |lua, cx, ()| {
@@ -295,6 +327,28 @@ impl UserData for AgentsCx<'_> {
 			let mut app = borrow(&cx.app)?;
 			let id = resolve(&app, spec)?;
 			ops::ask(&mut app, id, &text, cx.caller.is_carly()).map_err(mlua::Error::runtime)
+		});
+		methods.add_method("insert", |lua, cx, (spec, text): (Value, String)| {
+			let mut app = borrow(&cx.app)?;
+			let outcome = match resolve_for_insert(&app, spec)? {
+				Some(id) => ops::insert(&mut app, id, &text, cx.caller.is_carly())
+					.map_err(mlua::Error::runtime)?,
+				None => ops::InsertOutcome {
+					status:    ops::InsertStatus::Exited,
+					transport: None,
+					error:     Some(
+						stencil_i18n::tr!("cli.plugins_ops_agents.agent_gone").into_owned(),
+					),
+				},
+			};
+			wire::from_json(
+				lua,
+				&json!({
+					"status": outcome.status.as_str(),
+					"transport": outcome.transport.map(ops::InsertTransport::as_str),
+					"error": outcome.error,
+				}),
+			)
 		});
 		methods.add_method("interrupt", |_, cx, spec: Value| {
 			let mut app = borrow(&cx.app)?;
@@ -1254,5 +1308,71 @@ mod tests {
 		feed(&mut app.session, id, b"\x1b]9;4;3\x07");
 		app.session.poll();
 		assert!(app.session.pane(id).expect("omp").carly_working());
+	}
+
+	#[test]
+	fn agents_insert_reports_accepted_queued_busy_and_exited() {
+		let mut app = Tern::new(Session::new(Settings::default(), PathBuf::from("/tmp"), true));
+		let ready_id = app
+			.session
+			.new_agent(PathBuf::from("/tmp"), String::from("neutral-agent"), None);
+		let ready_input =
+			neutral_composer(&mut app.session, ready_id, json!({"composerPart": "composer"}));
+
+		let queued_id = app
+			.session
+			.new_agent(PathBuf::from("/tmp"), String::from("neutral-agent"), None);
+		let queued_input = neutral_composer(
+			&mut app.session,
+			queued_id,
+			json!({"composerPart": "composer", "ask": true}),
+		);
+
+		let exited_id = app
+			.session
+			.new_agent(PathBuf::from("/tmp"), String::from("neutral-agent"), None);
+		app.session.pane_mut(exited_id).expect("agent").exited = Some(0);
+
+		let lua = mlua::Lua::new();
+		super::super::scoped(&lua, &mut app, &super::super::Caller::Plugin("test".into()), |cx| {
+			lua.globals().set("cx", cx)?;
+			lua.globals().set("ready_id", lua_id(ready_id))?;
+			lua.globals().set("queued_id", lua_id(queued_id))?;
+			lua.globals().set("exited_id", lua_id(exited_id))?;
+			lua.load(
+				"
+				local r1 = cx.agents:insert(ready_id, 'hello accepted')
+				assert(r1.status == 'accepted', 'expected accepted, got ' .. tostring(r1.status))
+				assert(r1.transport == 'native', 'expected native transport')
+
+				local r_busy = cx.agents:insert(ready_id, 'second while pending')
+				assert(r_busy.status == 'busy', 'expected busy, got ' .. tostring(r_busy.status))
+				assert(type(r_busy.error) == 'string' and #r_busy.error > 0)
+
+				local r_queued = cx.agents:insert(queued_id, 'wait for ask')
+				assert(r_queued.status == 'queued', 'expected queued, got ' .. tostring(r_queued.status))
+				assert(r_queued.transport == nil)
+
+				local r_queued_busy = cx.agents:insert(queued_id, 'overwrite queued')
+				assert(r_queued_busy.status == 'busy', 'expected busy on queued pane')
+
+				local r_exited = cx.agents:insert(exited_id, 'after exit')
+				assert(r_exited.status == 'exited', 'expected exited, got ' .. tostring(r_exited.status))
+
+				local r_gone = cx.agents:insert(999999999, 'missing pane')
+				assert(r_gone.status == 'exited', 'expected exited for gone pane')
+			",
+			)
+			.exec()
+		})
+		.expect("insert statuses");
+
+		let sent = json!({"ev": "send", "sf": "s:1", "id": "k/input", "text": "hello accepted"});
+		assert_eq!(*ready_input.lock(), format!("\x1b_tsp;e;{sent}\x1b\\").into_bytes());
+		assert!(queued_input.lock().is_empty());
+		assert_eq!(
+			app.session.pane(queued_id).expect("queued").agent.prompt.as_deref(),
+			Some("wait for ask")
+		);
 	}
 }
