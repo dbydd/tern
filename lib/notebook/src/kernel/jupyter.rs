@@ -3,9 +3,7 @@
 
 use std::{
 	collections::{HashMap, VecDeque},
-	future::poll_fn,
 	path::PathBuf,
-	pin::Pin,
 	sync::{
 		Arc,
 		atomic::{AtomicBool, AtomicU64, Ordering},
@@ -13,8 +11,6 @@ use std::{
 	time::Duration,
 };
 
-use futures_core::Stream as _;
-use futures_sink::Sink as _;
 use http::header::{AUTHORIZATION, HeaderValue};
 use jiff::Timestamp;
 use parking_lot::Mutex;
@@ -47,6 +43,8 @@ const PING_INTERVAL: Duration = Duration::from_secs(30);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 /// Timeout for closing a WebSocket connection cleanly.
 const WS_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Timeout for optional `complete` and `inspect` requests ignored by a kernel.
+const OPTIONAL_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 /// Timeout for interrupt REST calls.
 const INTERRUPT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Maximum bounded capacity for queued outbound WebSocket frames.
@@ -89,17 +87,33 @@ impl std::fmt::Debug for JupyterSpec {
 
 /// Completed shell reply held until matching `IOPub` `status: idle` arrives.
 struct ExecuteReply {
-	status:   Done,
-	count:    Option<u32>,
-	set_next: Vec<(String, bool)>,
+	status:         Done,
+	count:          Option<u32>,
+	set_next:       Vec<(String, bool)>,
+	fallback_error: Option<Output>,
 }
 
 /// Tracking state for an in-flight Jupyter protocol message.
 enum OutgoingKind {
-	Execute { request: RequestId, reply: Option<ExecuteReply>, idle: bool },
-	Complete(RequestId),
-	Inspect(RequestId),
-	Variables { request: RequestId, variables: Option<Vec<Variable>>, idle: bool },
+	Execute {
+		request:   RequestId,
+		reply:     Option<ExecuteReply>,
+		idle:      bool,
+		saw_error: bool,
+	},
+	Complete {
+		request: RequestId,
+		sent_at: std::time::Instant,
+	},
+	Inspect {
+		request: RequestId,
+		sent_at: std::time::Instant,
+	},
+	Variables {
+		request:   RequestId,
+		variables: Option<Vec<Variable>>,
+		idle:      bool,
+	},
 }
 
 /// Outbound message queued for the WebSocket writer task.
@@ -128,9 +142,10 @@ impl HandshakeState {
 /// Timeout configuration for WebSocket connect, writes, and keepalive pings.
 #[derive(Clone, Copy)]
 struct WsTimeouts {
-	connect:       Duration,
-	write:         Duration,
-	ping_interval: Duration,
+	connect:          Duration,
+	write:            Duration,
+	ping_interval:    Duration,
+	optional_request: Duration,
 }
 
 /// Static parameters needed to probe and re-open the WebSocket to the same
@@ -259,12 +274,14 @@ impl Shared {
 enum IncomingOutcome {
 	Continue,
 	Ready,
+	Restarting,
+	KernelDead,
 	HandshakeFailed(String),
 }
 
 /// Result of probing `GET /api/kernels/{id}` during reconnect.
 enum ProbeResult {
-	Alive,
+	Alive { busy: bool },
 	Gone,
 	Unreachable,
 }
@@ -276,7 +293,7 @@ enum ProbeResult {
 /// id validation fails, `spec.target.kernel_id()` is missing, or the server
 /// rejects the restart request with a non-200/204 status.
 pub fn restart_remote(spec: &JupyterSpec) -> Result<(), Error> {
-	let (target, url_token) = JupyterTarget::parse(spec.target.url())
+	let (target, url_token) = JupyterTarget::from_base_url(spec.target.url())
 		.map_err(|message| Error::Remote { url: "<invalid>".to_owned(), message })?;
 	let base_url = target.url().to_owned();
 	let token = spec
@@ -321,11 +338,19 @@ impl JupyterKernel {
 	/// validation, REST kernel setup, TCP/TLS dialing, or the WebSocket upgrade
 	/// fails.
 	pub fn connect(spec: JupyterSpec, wake: Wake) -> Result<Self, Error> {
-		Self::connect_with_timeouts(spec, wake, CONNECT_TIMEOUT, WRITE_TIMEOUT, PING_INTERVAL)
+		Self::connect_with_timeouts(
+			spec,
+			wake,
+			CONNECT_TIMEOUT,
+			WRITE_TIMEOUT,
+			PING_INTERVAL,
+			OPTIONAL_REQUEST_TIMEOUT,
+		)
 	}
 
-	/// Connects using caller-specified connect, write, and keepalive ping
-	/// timeouts (used by tests for deterministic timeout verification).
+	/// Connects using caller-specified connect, write, keepalive ping, and
+	/// optional-request timeouts (used by tests for deterministic timeout
+	/// verification).
 	#[doc(hidden)]
 	pub fn connect_with_timeouts(
 		spec: JupyterSpec,
@@ -333,8 +358,9 @@ impl JupyterKernel {
 		connect_timeout: Duration,
 		write_timeout: Duration,
 		ping_interval: Duration,
+		optional_request_timeout: Duration,
 	) -> Result<Self, Error> {
-		let (parsed_target, url_token) = JupyterTarget::parse(spec.target.url())
+		let (parsed_target, url_token) = JupyterTarget::from_base_url(spec.target.url())
 			.map_err(|message| Error::Remote { url: "<invalid>".to_owned(), message })?;
 		let base_url = parsed_target.url().to_owned();
 		let target = parsed_target
@@ -453,7 +479,12 @@ impl JupyterKernel {
 		};
 
 		let (close, closed) = flume::bounded::<()>(1);
-		let timeouts = WsTimeouts { connect: connect_timeout, write: write_timeout, ping_interval };
+		let timeouts = WsTimeouts {
+			connect: connect_timeout,
+			write: write_timeout,
+			ping_interval,
+			optional_request: optional_request_timeout,
+		};
 		let reconnect = ReconnectTarget {
 			base_url: base_url.clone(),
 			kernel_id: kernel_id.clone(),
@@ -619,9 +650,10 @@ impl JupyterKernel {
 					.pending
 					.lock()
 					.insert(msg_id.clone(), OutgoingKind::Execute {
-						request: id,
-						reply:   None,
-						idle:    false,
+						request:   id,
+						reply:     None,
+						idle:      false,
+						saw_error: false,
 					});
 				let payload = envelope(
 					&msg_id,
@@ -645,7 +677,10 @@ impl JupyterKernel {
 					.shared
 					.pending
 					.lock()
-					.insert(msg_id.clone(), OutgoingKind::Complete(id));
+					.insert(msg_id.clone(), OutgoingKind::Complete {
+						request: id,
+						sent_at: std::time::Instant::now(),
+					});
 				let payload = envelope(
 					&msg_id,
 					&self.shared.session_id,
@@ -661,7 +696,10 @@ impl JupyterKernel {
 					.shared
 					.pending
 					.lock()
-					.insert(msg_id.clone(), OutgoingKind::Inspect(id));
+					.insert(msg_id.clone(), OutgoingKind::Inspect {
+						request: id,
+						sent_at: std::time::Instant::now(),
+					});
 				let payload = envelope(
 					&msg_id,
 					&self.shared.session_id,
@@ -804,42 +842,13 @@ impl Engine for JupyterKernel {
 
 type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
-/// Minimal `Stream::poll_next` wrapper (avoids pulling in `futures-util`).
-async fn ws_next<S>(ws: &mut WebSocketStream<S>) -> Option<Result<Message, tokio_websockets::Error>>
-where
-	S: AsyncRead + AsyncWrite + Unpin,
-{
-	poll_fn(|cx| Pin::new(&mut *ws).poll_next(cx)).await
-}
-
-/// Minimal `Sink` send + flush wrapper (avoids pulling in `futures-util`).
-async fn ws_send<S>(
-	ws: &mut WebSocketStream<S>,
-	message: Message,
-) -> Result<(), tokio_websockets::Error>
-where
-	S: AsyncRead + AsyncWrite + Unpin,
-{
-	poll_fn(|cx| Pin::new(&mut *ws).poll_ready(cx)).await?;
-	Pin::new(&mut *ws).start_send(message)?;
-	poll_fn(|cx| Pin::new(&mut *ws).poll_flush(cx)).await
-}
-
-/// Minimal `Sink::poll_close` wrapper.
-async fn ws_close<S>(ws: &mut WebSocketStream<S>) -> Result<(), tokio_websockets::Error>
-where
-	S: AsyncRead + AsyncWrite + Unpin,
-{
-	poll_fn(|cx| Pin::new(&mut *ws).poll_close(cx)).await
-}
-
 /// Closes the WebSocket with a bounded 2-second timeout so a half-open socket
 /// cannot hang shutdown.
 async fn close_ws<S>(ws: &mut WebSocketStream<S>)
 where
 	S: AsyncRead + AsyncWrite + Unpin,
 {
-	let _ = tokio::time::timeout(WS_CLOSE_TIMEOUT, ws_close(ws)).await;
+	let _ = tokio::time::timeout(WS_CLOSE_TIMEOUT, stencil_net::ws::close(ws)).await;
 }
 
 /// Sends one WebSocket frame with write timeout, cancellable by `closed`.
@@ -855,7 +864,7 @@ async fn ws_send_cancellable(
 			close_ws(ws).await;
 			Ok(false)
 		},
-		res = tokio::time::timeout(timeout, ws_send(ws, message)) => {
+		res = tokio::time::timeout(timeout, stencil_net::ws::send(ws, message)) => {
 			match res {
 				Ok(Ok(())) => Ok(true),
 				Ok(Err(error)) => Err(format!(
@@ -877,7 +886,7 @@ async fn run_ws(
 	reconnect: ReconnectTarget,
 	timeouts: WsTimeouts,
 ) {
-	let mut reconnect_attempts: usize = 0;
+	let mut reconnect_state = ReconnectState { attempts: 0, busy: false };
 	loop {
 		let drop_reason = run_ws_connection(
 			&mut ws,
@@ -886,17 +895,25 @@ async fn run_ws(
 			&shared,
 			&reconnect,
 			timeouts,
-			&mut reconnect_attempts,
+			&mut reconnect_state,
 		)
 		.await;
 
 		match drop_reason {
 			WsExit::Closed => return,
+			WsExit::KernelDead => {
+				fail_all_pending(&shared);
+				cleanup.disarm();
+				shared.push(Event::Died {
+					code:    None,
+					message: "Remote kernel died on server".to_owned(),
+				});
+				close_ws(&mut ws).await;
+				return;
+			},
 			WsExit::HandshakeFailed(message) => {
 				fail_all_pending(&shared);
-				if shared.ever_ready.load(Ordering::Acquire) {
-					cleanup.disarm();
-				} else {
+				if !shared.ever_ready.load(Ordering::Acquire) {
 					cleanup.delete_via_thread().await;
 				}
 				shared.push(Event::Died { code: None, message });
@@ -915,12 +932,13 @@ async fn run_ws(
 					&shared,
 					&reconnect,
 					timeouts,
-					&mut reconnect_attempts,
+					&mut reconnect_state.attempts,
 				)
 				.await
 				{
-					ReconnectOutcome::Connected(new_ws) => {
+					ReconnectOutcome::Connected { ws: new_ws, busy } => {
 						ws = *new_ws;
+						reconnect_state.busy = busy;
 					},
 					ReconnectOutcome::Closed => return,
 					ReconnectOutcome::KernelExited => {
@@ -932,7 +950,6 @@ async fn run_ws(
 						return;
 					},
 					ReconnectOutcome::Lost => {
-						cleanup.disarm();
 						shared.push(Event::Died {
 							code:    None,
 							message: "Lost connection to remote Jupyter server".to_owned(),
@@ -947,15 +964,47 @@ async fn run_ws(
 
 enum WsExit {
 	Closed,
+	KernelDead,
 	HandshakeFailed(String),
 	Dropped(String),
 }
 
 enum ReconnectOutcome {
-	Connected(Box<WsStream>),
+	Connected { ws: Box<WsStream>, busy: bool },
 	Closed,
 	KernelExited,
 	Lost,
+}
+
+async fn send_kernel_info_handshake(
+	ws: &mut WsStream,
+	closed: &flume::Receiver<()>,
+	shared: &Shared,
+	timeouts: WsTimeouts,
+	token: Option<&str>,
+) -> Result<(), WsExit> {
+	let msg_id = shared.msg_id();
+	*shared.handshake.lock() = HandshakeState::new(msg_id.clone());
+	let payload =
+		envelope(&msg_id, &shared.session_id, "kernel_info_request", "shell", json!({}), json!({}));
+	match ws_send_cancellable(
+		ws,
+		closed,
+		Message::text(payload),
+		timeouts.write.min(timeouts.connect),
+		token,
+	)
+	.await
+	{
+		Ok(true) => Ok(()),
+		Ok(false) => Err(WsExit::Closed),
+		Err(reason) => Err(WsExit::Dropped(reason)),
+	}
+}
+
+struct ReconnectState {
+	attempts: usize,
+	busy:     bool,
 }
 
 async fn run_ws_connection(
@@ -965,27 +1014,20 @@ async fn run_ws_connection(
 	shared: &Shared,
 	reconnect: &ReconnectTarget,
 	timeouts: WsTimeouts,
-	reconnect_attempts: &mut usize,
+	reconnect_state: &mut ReconnectState,
 ) -> WsExit {
-	let msg_id = shared.msg_id();
-	*shared.handshake.lock() = HandshakeState::new(msg_id.clone());
-	let handshake_payload =
-		envelope(&msg_id, &shared.session_id, "kernel_info_request", "shell", json!({}), json!({}));
-	let mut handshake_deadline = Some(Instant::now() + timeouts.connect);
-	let mut handshake_complete = false;
-	match ws_send_cancellable(
-		ws,
-		closed,
-		Message::text(handshake_payload),
-		timeouts.write.min(timeouts.connect),
-		reconnect.token.as_deref(),
-	)
-	.await
+	let reconnected_busy = std::mem::take(&mut reconnect_state.busy);
+	if let Err(exit) =
+		send_kernel_info_handshake(ws, closed, shared, timeouts, reconnect.token.as_deref()).await
 	{
-		Ok(true) => {},
-		Ok(false) => return WsExit::Closed,
-		Err(reason) => return WsExit::Dropped(reason),
+		return exit;
 	}
+	if reconnected_busy {
+		reconnect_state.attempts = 0;
+		shared.push(Event::Status(Status::Busy));
+	}
+	let mut handshake_deadline = (!reconnected_busy).then(|| Instant::now() + timeouts.connect);
+	let mut handshake_complete = false;
 
 	let mut ping_tick =
 		tokio::time::interval_at(Instant::now() + timeouts.ping_interval, timeouts.ping_interval);
@@ -993,8 +1035,17 @@ async fn run_ws_connection(
 	let mut missed_pongs: u8 = 0;
 
 	loop {
+		let optional_deadline = handshake_complete
+			.then(|| next_optional_deadline(shared, timeouts.optional_request))
+			.flatten();
 		let handshake_sleep = async {
 			match handshake_deadline {
+				Some(deadline) => tokio::time::sleep_until(deadline).await,
+				None => std::future::pending::<()>().await,
+			}
+		};
+		let optional_sleep = async {
+			match optional_deadline {
 				Some(deadline) => tokio::time::sleep_until(deadline).await,
 				None => std::future::pending::<()>().await,
 			}
@@ -1012,6 +1063,9 @@ async fn run_ws_connection(
 				return WsExit::HandshakeFailed(
 					"Timed out waiting for remote kernel handshake".to_owned(),
 				);
+			},
+			() = optional_sleep, if optional_deadline.is_some() => {
+				expire_optional_requests(shared, timeouts.optional_request);
 			},
 			_ = ping_tick.tick() => {
 				if missed_pongs >= 2 {
@@ -1057,7 +1111,7 @@ async fn run_ws_connection(
 					}
 				}
 			},
-			incoming = ws_next(ws) => {
+			incoming = stencil_net::ws::next(ws) => {
 				match incoming {
 					Some(Ok(message)) => {
 						missed_pongs = 0;
@@ -1094,10 +1148,29 @@ async fn run_ws_connection(
 							IncomingOutcome::Ready => {
 								handshake_deadline = None;
 								handshake_complete = true;
-								*reconnect_attempts = 0;
+								reconnect_state.attempts = 0;
+								refresh_optional_sent_at(shared);
 								if !shared.outbox.lock().is_empty() {
 									let _ = shared.outbox_notify.try_send(());
 								}
+							},
+							IncomingOutcome::Restarting => {
+								handshake_complete = false;
+								handshake_deadline = Some(Instant::now() + timeouts.connect);
+								if let Err(exit) = send_kernel_info_handshake(
+									ws,
+									closed,
+									shared,
+									timeouts,
+									reconnect.token.as_deref(),
+								)
+								.await
+								{
+									return exit;
+								}
+							},
+							IncomingOutcome::KernelDead => {
+								return WsExit::KernelDead;
 							},
 							IncomingOutcome::HandshakeFailed(msg) => {
 								return WsExit::HandshakeFailed(msg);
@@ -1119,14 +1192,72 @@ async fn run_ws_connection(
 	}
 }
 
+fn next_optional_deadline(shared: &Shared, timeout: Duration) -> Option<Instant> {
+	shared
+		.pending
+		.lock()
+		.values()
+		.filter_map(|kind| match kind {
+			OutgoingKind::Complete { sent_at, .. } | OutgoingKind::Inspect { sent_at, .. } => {
+				Some(*sent_at)
+			},
+			OutgoingKind::Execute { .. } | OutgoingKind::Variables { .. } => None,
+		})
+		.min()
+		.and_then(|earliest| earliest.checked_add(timeout))
+		.map(Instant::from_std)
+}
+
+fn refresh_optional_sent_at(shared: &Shared) {
+	let now = std::time::Instant::now();
+	for kind in shared.pending.lock().values_mut() {
+		if let OutgoingKind::Complete { sent_at, .. } | OutgoingKind::Inspect { sent_at, .. } = kind {
+			*sent_at = now;
+		}
+	}
+}
+
+fn expire_optional_requests(shared: &Shared, timeout: Duration) {
+	let now = std::time::Instant::now();
+	let mut pending = shared.pending.lock();
+	let expired_keys: Vec<String> = pending
+		.iter()
+		.filter_map(|(id, kind)| match kind {
+			OutgoingKind::Complete { sent_at, .. } | OutgoingKind::Inspect { sent_at, .. }
+				if now.saturating_duration_since(*sent_at) >= timeout =>
+			{
+				Some(id.clone())
+			},
+			_ => None,
+		})
+		.collect();
+	if expired_keys.is_empty() {
+		return;
+	}
+	let mut events = Vec::with_capacity(expired_keys.len());
+	for key in expired_keys {
+		if let Some(kind) = pending.remove(&key) {
+			events.push(aborted_event_for(kind));
+		}
+	}
+	drop(pending);
+	shared.push_many(events);
+}
+
 fn pop_next_outbox(shared: &Shared) -> (Option<OutboundMsg>, bool) {
 	let current_gen = shared.conn_gen.load(Ordering::Acquire);
 	let mut outbox = shared.outbox.lock();
 	while let Some(msg) = outbox.pop_front() {
-		if let Some(ref id) = msg.msg_id
-			&& !shared.pending.lock().contains_key(id)
-		{
-			continue;
+		if let Some(ref id) = msg.msg_id {
+			let mut pending = shared.pending.lock();
+			let Some(kind) = pending.get_mut(id) else {
+				continue;
+			};
+			if let OutgoingKind::Complete { sent_at, .. } | OutgoingKind::Inspect { sent_at, .. } =
+				kind
+			{
+				*sent_at = std::time::Instant::now();
+			}
 		}
 		if let Some(conn_gen) = msg.conn_gen
 			&& conn_gen != current_gen
@@ -1161,11 +1292,11 @@ async fn probe_and_reconnect(
 			_ = closed.recv_async() => return ReconnectOutcome::Closed,
 			res = probe_kernel_status(reconnect, timeouts.connect) => res,
 		};
-		match probe {
+		let busy = match probe {
 			ProbeResult::Gone => return ReconnectOutcome::KernelExited,
 			ProbeResult::Unreachable => continue,
-			ProbeResult::Alive => {},
-		}
+			ProbeResult::Alive { busy } => busy,
+		};
 		let ws_attempt = tokio::select! {
 			_ = closed.recv_async() => return ReconnectOutcome::Closed,
 			res = tokio::time::timeout(
@@ -1180,7 +1311,7 @@ async fn probe_and_reconnect(
 			) => res,
 		};
 		if let Ok(Ok(stream)) = ws_attempt {
-			return ReconnectOutcome::Connected(Box::new(stream));
+			return ReconnectOutcome::Connected { ws: Box::new(stream), busy };
 		}
 	}
 	ReconnectOutcome::Lost
@@ -1195,7 +1326,17 @@ async fn probe_kernel_status(reconnect: &ReconnectTarget, timeout: Duration) -> 
 			let agent = http_agent(timeout);
 			let result =
 				match send_rest(&agent, "GET", "GET /api/kernels/<id>", &url, None, token.as_deref()) {
-					Ok((status, _)) if (200..300).contains(&status) => ProbeResult::Alive,
+					Ok((status, body)) if (200..300).contains(&status) => {
+						let busy = serde_json::from_str::<Value>(&body)
+							.ok()
+							.and_then(|v| {
+								v.get("execution_state")
+									.and_then(Value::as_str)
+									.map(|s| s == "busy")
+							})
+							.unwrap_or(false);
+						ProbeResult::Alive { busy }
+					},
 					Ok((404 | 410, _)) => ProbeResult::Gone,
 					Ok(_) | Err(_) => ProbeResult::Unreachable,
 				};
@@ -1213,10 +1354,10 @@ fn aborted_event_for(kind: OutgoingKind) -> Event {
 		OutgoingKind::Execute { request, .. } => {
 			Event::Done { request, status: Done::Aborted, count: None }
 		},
-		OutgoingKind::Complete(request) => {
+		OutgoingKind::Complete { request, .. } => {
 			Event::Completions { request, completions: Completions::default() }
 		},
-		OutgoingKind::Inspect(request) => {
+		OutgoingKind::Inspect { request, .. } => {
 			Event::Inspection { request, found: false, data: MimeBundle::default() }
 		},
 		OutgoingKind::Variables { request, .. } => {
@@ -1392,6 +1533,14 @@ fn handle_incoming_value(mut value: Value, shared: &Shared) -> IncomingOutcome {
 			let Some(state) = content.get("execution_state").and_then(Value::as_str) else {
 				return IncomingOutcome::Continue;
 			};
+			if state == "dead" {
+				return IncomingOutcome::KernelDead;
+			}
+			if state == "restarting" {
+				shared.push(Event::Status(Status::Starting));
+				fail_all_pending(shared);
+				return IncomingOutcome::Restarting;
+			}
 			let status = match state {
 				"starting" => Status::Starting,
 				"busy" => Status::Busy,
@@ -1551,26 +1700,15 @@ fn handle_incoming_value(mut value: Value, shared: &Shared) -> IncomingOutcome {
 			let Some(id) = parent_msg_id.as_deref() else {
 				return IncomingOutcome::Continue;
 			};
-			let req_id = match shared.pending.lock().get(id) {
-				Some(OutgoingKind::Execute { request, .. }) => *request,
+			let req_id = match shared.pending.lock().get_mut(id) {
+				Some(OutgoingKind::Execute { request, saw_error, .. }) => {
+					*saw_error = true;
+					*request
+				},
 				_ => return IncomingOutcome::Continue,
 			};
-			let ename = take_string(&mut content, "ename").unwrap_or_else(|| "Error".to_owned());
-			let evalue = take_string(&mut content, "evalue").unwrap_or_default();
-			let traceback = match content.remove("traceback") {
-				Some(Value::Array(items)) => items
-					.into_iter()
-					.filter_map(|v| match v {
-						Value::String(s) => Some(s),
-						_ => None,
-					})
-					.collect(),
-				_ => Vec::new(),
-			};
-			shared.push(Event::Output {
-				request: req_id,
-				output:  Output::Error { ename, evalue, traceback },
-			});
+			let output = take_error_output(&mut content);
+			shared.push(Event::Output { request: req_id, output });
 		},
 		"clear_output" => {
 			if !channel_matches(channel.as_deref(), "iopub") {
@@ -1655,7 +1793,8 @@ fn handle_incoming_value(mut value: Value, shared: &Shared) -> IncomingOutcome {
 			}
 
 			let set_next = parse_set_next_payload(&content);
-			let exec_reply = ExecuteReply { status, count, set_next };
+			let fallback_error = (status == Done::Error).then(|| take_error_output(&mut content));
+			let exec_reply = ExecuteReply { status, count, set_next, fallback_error };
 
 			let mut pending = shared.pending.lock();
 			let Some(OutgoingKind::Execute { reply, idle, .. }) = pending.get_mut(id) else {
@@ -1679,13 +1818,13 @@ fn handle_incoming_value(mut value: Value, shared: &Shared) -> IncomingOutcome {
 			};
 			let req_id = {
 				let mut pending = shared.pending.lock();
-				if !matches!(pending.get(id), Some(OutgoingKind::Complete(_))) {
+				if !matches!(pending.get(id), Some(OutgoingKind::Complete { .. })) {
 					return IncomingOutcome::Continue;
 				}
-				let Some(OutgoingKind::Complete(req_id)) = pending.remove(id) else {
+				let Some(OutgoingKind::Complete { request, .. }) = pending.remove(id) else {
 					return IncomingOutcome::Continue;
 				};
-				req_id
+				request
 			};
 			let completions = parse_completions(&content);
 			shared.push(Event::Completions { request: req_id, completions });
@@ -1699,13 +1838,13 @@ fn handle_incoming_value(mut value: Value, shared: &Shared) -> IncomingOutcome {
 			};
 			let req_id = {
 				let mut pending = shared.pending.lock();
-				if !matches!(pending.get(id), Some(OutgoingKind::Inspect(_))) {
+				if !matches!(pending.get(id), Some(OutgoingKind::Inspect { .. })) {
 					return IncomingOutcome::Continue;
 				}
-				let Some(OutgoingKind::Inspect(req_id)) = pending.remove(id) else {
+				let Some(OutgoingKind::Inspect { request, .. }) = pending.remove(id) else {
 					return IncomingOutcome::Continue;
 				};
-				req_id
+				request
 			};
 			let found = content
 				.get("found")
@@ -1719,9 +1858,28 @@ fn handle_incoming_value(mut value: Value, shared: &Shared) -> IncomingOutcome {
 	IncomingOutcome::Continue
 }
 
+fn take_error_output(content: &mut Map<String, Value>) -> Output {
+	let ename = take_string(content, "ename").unwrap_or_else(|| "Error".to_owned());
+	let evalue = take_string(content, "evalue").unwrap_or_default();
+	let traceback = match content.remove("traceback") {
+		Some(Value::Array(items)) => items
+			.into_iter()
+			.filter_map(|v| match v {
+				Value::String(s) => Some(s),
+				_ => None,
+			})
+			.collect(),
+		_ => Vec::new(),
+	};
+	Output::Error { ename, evalue, traceback }
+}
+
 fn finish_entry(kind: OutgoingKind, events: &mut Vec<Event>) {
 	match kind {
-		OutgoingKind::Execute { request, reply: Some(reply), .. } => {
+		OutgoingKind::Execute { request, reply: Some(reply), saw_error, .. } => {
+			if !saw_error && let Some(output) = reply.fallback_error {
+				events.push(Event::Output { request, output });
+			}
 			for (text, replace) in reply.set_next {
 				events.push(Event::SetInput { request, text, replace });
 			}

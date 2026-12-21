@@ -8694,8 +8694,6 @@ name = "stencil-notebook"
 version = "0.1.0"
 dependencies = [
  "flume",
- "futures-core",
- "futures-sink",
  "http",
  "jiff",
  "parking_lot",
@@ -8710,6 +8708,7 @@ dependencies = [
  "stencil-hash",
  "stencil-i18n",
  "stencil-markdown",
+ "stencil-net",
  "stencil-os",
  "stencil-thread",
  "tempfile",

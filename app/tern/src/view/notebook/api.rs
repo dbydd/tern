@@ -233,6 +233,28 @@ pub fn restart(lua: &Lua, app: &mut Tern, id: u64) -> mlua::Result<AnyUserData> 
 	)
 }
 
+/// Checks whether a staged `connect_jupyter` attempt has settled.
+#[cfg(desktop)]
+fn connect_jupyter_status(view: &NotebookView, attempt: u64) -> Option<Result<Value, String>> {
+	if let Some((err_attempt, msg)) = &view.kernel.connect_error
+		&& *err_attempt == attempt
+	{
+		return Some(Err(msg.clone()));
+	}
+	if view.kernel.connected_attempt == Some(attempt) {
+		if let Some(message) = &view.kernel.dead {
+			return Some(Err(message.clone()));
+		}
+		if view.kernel.chip_state() == kernel::Chip::Idle {
+			return Some(Ok(view.kernel.state()));
+		}
+	}
+	if view.kernel.connect_seq != attempt {
+		return Some(Err(tr!("blocks.notebook.kernel_stopped_or_restarted_again").into_owned()));
+	}
+	None
+}
+
 /// Connects notebook block `id` to a remote Jupyter Server and awaits the
 /// kernel becoming idle.
 pub fn connect_jupyter(
@@ -259,20 +281,7 @@ pub fn connect_jupyter(
 				Ok(view) => view,
 				Err(message) => return Some(Err(message)),
 			};
-			if let Some((err_attempt, msg)) = &view.kernel.connect_error
-				&& *err_attempt == attempt
-			{
-				return Some(Err(msg.clone()));
-			}
-			if view.kernel.connected_attempt == Some(attempt) {
-				return Some(Ok(view.kernel.state()));
-			}
-			if view.kernel.connect_seq != attempt {
-				return Some(Err(
-					tr!("blocks.notebook.kernel_stopped_or_restarted_again").into_owned(),
-				));
-			}
-			None
+			connect_jupyter_status(view, attempt)
 		})
 	}
 	#[cfg(not(desktop))]
@@ -422,5 +431,35 @@ mod tests {
 		view.kernel.info = Some(info);
 		let after = super::super::variables::stamp(view).expect("stamp after shutdown");
 		assert_ne!(before, after, "epoch change must invalidate stamp even with pid == 0");
+	}
+
+	#[test]
+	#[cfg(desktop)]
+	fn connect_jupyter_status_waits_for_idle_even_after_connected_attempt_is_set() {
+		let mut app = Tern::new(crate::session::Session::new(
+			crate::settings::Settings::default(),
+			std::path::PathBuf::from("/tmp"),
+			true,
+		));
+		let id = app
+			.session
+			.new_notebook(
+				crate::session::file::FileRef::local("/work/remote.ipynb"),
+				crate::session::file::Where::Default,
+			)
+			.expect("notebook opens");
+		app.render();
+
+		let view = app
+			.stage
+			.registered_mut::<NotebookView>(id)
+			.expect("notebook view");
+		view.kernel.connect_seq = 1;
+		assert!(connect_jupyter_status(view, 1).is_none());
+
+		// Even if connected_attempt matches, non-Idle chip state keeps awaiting.
+		view.kernel.connected_attempt = Some(1);
+		assert_ne!(view.kernel.chip_state(), kernel::Chip::Idle);
+		assert!(connect_jupyter_status(view, 1).is_none());
 	}
 }

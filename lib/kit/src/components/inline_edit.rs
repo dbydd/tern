@@ -228,6 +228,7 @@ impl<A: 'static> RetainedComponent for InlineEdit<A> {
 	}
 
 	fn patch(doc: &mut Document, root: NodeId, state: &mut InlineEditState, props: Self) {
+		doc.patch_attr(root, "type", if props.secret { "password" } else { "text" });
 		doc.patch_attr(root, "aria-label", props.label);
 		state.value = props.value;
 		state.walk = props.walk;

@@ -18995,6 +18995,12 @@ vi = "Đầu vào bị ẩn"
 zh-Hans = "输入已隐藏"
 zh-Hant = "輸入已隱藏"
 
+[blocks.notebook.insecure_jupyter_http]
+en = "Connecting over unencrypted HTTP"
+
+[blocks.notebook.insecure_jupyter_http_detail]
+en = "Use https:// for remote servers, or an SSH tunnel to localhost."
+
 [blocks.notebook.insert_below]
 en = "Insert below"
 ar = "إدراج أسفل"

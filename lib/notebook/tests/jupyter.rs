@@ -6,17 +6,13 @@
 
 use std::{
 	collections::VecDeque,
-	future::poll_fn,
-	pin::Pin,
 	sync::{
 		Arc,
-		atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering},
+		atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering},
 	},
 	time::{Duration, Instant},
 };
 
-use futures_core::Stream as _;
-use futures_sink::Sink as _;
 use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
 use stencil_notebook::{
@@ -48,38 +44,42 @@ enum ReplyOrder {
 
 #[derive(Default)]
 struct ServerState {
-	expected_token:             Option<String>,
-	created_kernels:            Mutex<Vec<(String, Value)>>,
-	get_kernels:                Mutex<Vec<String>>,
-	restarted:                  Mutex<Vec<String>>,
-	interrupted:                AtomicUsize,
-	deleted:                    Mutex<Vec<String>>,
-	delete_signal:              Mutex<Option<flume::Sender<String>>>,
-	input_replies:              Mutex<Vec<(Value, Value)>>,
-	ws_auth_headers:            Mutex<Vec<Option<String>>>,
-	ws_paths:                   Mutex<Vec<String>>,
-	ws_connections:             AtomicUsize,
-	executed_codes:             Mutex<Vec<String>>,
-	exec_requests:              Mutex<Vec<Value>>,
-	drop_ws_on_exec:            AtomicBool,
-	drop_ws_once_on_exec:       AtomicBool,
-	close_ws_on_connect:        AtomicBool,
-	get_status_override:        AtomicU16,
-	http_error_status:          AtomicU16,
-	http_error_body:            Mutex<Option<String>>,
-	kernel_info_error:          AtomicBool,
-	hang_kernel_info:           AtomicBool,
-	busy_before_info:           AtomicBool,
-	skip_info_idle:             AtomicBool,
-	send_bogus_info_first:      AtomicBool,
-	unrelated_idle_before_info: AtomicBool,
-	unrelated_idle_sent:        Mutex<Option<flume::Sender<()>>>,
-	release_info_reply:         Mutex<Option<flume::Receiver<()>>>,
-	ignore_pings:               AtomicBool,
-	language_name:              Mutex<Option<String>>,
-	vars_use_text_repr:         AtomicBool,
-	send_binary_frame:          AtomicBool,
-	reply_orders:               Mutex<VecDeque<ReplyOrder>>,
+	expected_token:              Option<String>,
+	created_kernels:             Mutex<Vec<(String, Value)>>,
+	get_kernels:                 Mutex<Vec<String>>,
+	restarted:                   Mutex<Vec<String>>,
+	interrupted:                 AtomicUsize,
+	deleted:                     Mutex<Vec<String>>,
+	delete_signal:               Mutex<Option<flume::Sender<String>>>,
+	input_replies:               Mutex<Vec<(Value, Value)>>,
+	ws_auth_headers:             Mutex<Vec<Option<String>>>,
+	ws_paths:                    Mutex<Vec<String>>,
+	ws_connections:              AtomicUsize,
+	executed_codes:              Mutex<Vec<String>>,
+	exec_requests:               Mutex<Vec<Value>>,
+	drop_ws_on_exec:             AtomicBool,
+	drop_ws_once_on_exec:        AtomicBool,
+	close_ws_on_connect:         AtomicBool,
+	reject_ws_upgrade:           AtomicBool,
+	get_status_override:         AtomicU16,
+	get_execution_state:         Mutex<Option<String>>,
+	http_error_status:           AtomicU16,
+	http_error_body:             Mutex<Option<String>>,
+	kernel_info_error:           AtomicBool,
+	hang_kernel_info:            AtomicBool,
+	delay_next_info_ms:          AtomicU64,
+	busy_before_info:            AtomicBool,
+	skip_info_idle:              AtomicBool,
+	send_bogus_info_first:       AtomicBool,
+	unrelated_idle_before_info:  AtomicBool,
+	unrelated_idle_sent:         Mutex<Option<flume::Sender<()>>>,
+	release_info_reply:          Mutex<Option<flume::Receiver<()>>>,
+	ignore_pings:                AtomicBool,
+	ignore_complete_and_inspect: AtomicBool,
+	language_name:               Mutex<Option<String>>,
+	vars_use_text_repr:          AtomicBool,
+	send_binary_frame:           AtomicBool,
+	reply_orders:                Mutex<VecDeque<ReplyOrder>>,
 }
 
 struct MockServer {
@@ -224,6 +224,11 @@ async fn serve_connection(mut stream: TcpStream, state: Arc<ServerState>) {
 			&& line.to_ascii_lowercase().contains("websocket")
 	});
 	if is_ws {
+		if state.reject_ws_upgrade.load(Ordering::Acquire) {
+			write_http(&mut stream, "503 Service Unavailable", r#"{"message":"upgrade refused"}"#)
+				.await;
+			return;
+		}
 		let Ok((req, ws)) = ServerBuilder::new().accept(stream).await else {
 			return;
 		};
@@ -289,8 +294,14 @@ async fn serve_connection(mut stream: TcpStream, state: Arc<ServerState>) {
 			} else if status == 503 {
 				write_http(&mut stream, "503 Service Unavailable", r#"{"message":"down"}"#).await;
 			} else {
-				write_http(&mut stream, "200 OK", &format!(r#"{{"id":"{rest}","name":"python3"}}"#))
-					.await;
+				let exec_state = state.get_execution_state.lock().clone();
+				let body = match exec_state {
+					Some(exec_state) => {
+						format!(r#"{{"id":"{rest}","name":"python3","execution_state":"{exec_state}"}}"#)
+					},
+					None => format!(r#"{{"id":"{rest}","name":"python3"}}"#),
+				};
+				write_http(&mut stream, "200 OK", &body).await;
 			}
 			return;
 		} else if method == "DELETE" {
@@ -307,13 +318,6 @@ async fn serve_connection(mut stream: TcpStream, state: Arc<ServerState>) {
 	}
 }
 
-async fn ws_next<S>(ws: &mut WebSocketStream<S>) -> Option<Result<Message, tokio_websockets::Error>>
-where
-	S: AsyncRead + AsyncWrite + Unpin,
-{
-	poll_fn(|cx| Pin::new(&mut *ws).poll_next(cx)).await
-}
-
 async fn ws_send<S>(
 	ws: &mut WebSocketStream<S>,
 	value: &Value,
@@ -321,21 +325,7 @@ async fn ws_send<S>(
 where
 	S: AsyncRead + AsyncWrite + Unpin,
 {
-	poll_fn(|cx| Pin::new(&mut *ws).poll_ready(cx)).await?;
-	Pin::new(&mut *ws).start_send(Message::text(value.to_string()))?;
-	poll_fn(|cx| Pin::new(&mut *ws).poll_flush(cx)).await
-}
-
-async fn ws_send_raw<S>(
-	ws: &mut WebSocketStream<S>,
-	msg: Message,
-) -> Result<(), tokio_websockets::Error>
-where
-	S: AsyncRead + AsyncWrite + Unpin,
-{
-	poll_fn(|cx| Pin::new(&mut *ws).poll_ready(cx)).await?;
-	Pin::new(&mut *ws).start_send(msg)?;
-	poll_fn(|cx| Pin::new(&mut *ws).poll_flush(cx)).await
+	stencil_net::ws::send(ws, Message::text(value.to_string())).await
 }
 
 fn encode_binary_frame(msg_type: &str, parent_header: &Value, content: Value) -> Vec<u8> {
@@ -381,13 +371,13 @@ async fn serve_ws(mut ws: WebSocketStream<TcpStream>, state: Arc<ServerState>) {
 		return;
 	}
 	let mut exec_count = 0u32;
-	while let Some(Ok(message)) = ws_next(&mut ws).await {
+	while let Some(Ok(message)) = stencil_net::ws::next(&mut ws).await {
 		if message.is_close() {
 			break;
 		}
 		if message.is_ping() {
 			if !state.ignore_pings.load(Ordering::Acquire) {
-				let _ = ws_send_raw(&mut ws, Message::pong(message.into_payload())).await;
+				let _ = stencil_net::ws::send(&mut ws, Message::pong(message.into_payload())).await;
 			}
 			continue;
 		}
@@ -422,6 +412,10 @@ async fn serve_ws(mut ws: WebSocketStream<TcpStream>, state: Arc<ServerState>) {
 					// Leave WS open without sending kernel_info_reply to trigger
 					// handshake timeout.
 					continue;
+				}
+				let delay_ms = state.delay_next_info_ms.swap(0, Ordering::AcqRel);
+				if delay_ms > 0 {
+					tokio::time::sleep(Duration::from_millis(delay_ms)).await;
 				}
 				if state.send_bogus_info_first.swap(false, Ordering::AcqRel) {
 					let wrong_id = reply_msg(
@@ -560,7 +554,7 @@ async fn serve_ws(mut ws: WebSocketStream<TcpStream>, state: Arc<ServerState>) {
 						&header,
 						json!({ "name": "stdout", "text": "from-binary\n" }),
 					);
-					let _ = ws_send_raw(&mut ws, Message::binary(frame)).await;
+					let _ = stencil_net::ws::send(&mut ws, Message::binary(frame)).await;
 					let _ = ws_send(
 						&mut ws,
 						&reply_msg(
@@ -713,6 +707,31 @@ async fn serve_ws(mut ws: WebSocketStream<TcpStream>, state: Arc<ServerState>) {
 						.await;
 						let _ = ws_send(&mut ws, &status_msg("idle", &header)).await;
 					},
+					"boom_reply_only" => {
+						let _ = ws_send(
+							&mut ws,
+							&reply_msg(
+								"execute_reply",
+								"shell",
+								&header,
+								json!({
+									"status": "error",
+									"execution_count": exec_count,
+									"ename": "RuntimeError",
+									"evalue": "rate-limited iopub",
+									"traceback": ["frame 1", "RuntimeError: rate-limited iopub"]
+								}),
+							),
+						)
+						.await;
+						let _ = ws_send(&mut ws, &status_msg("idle", &header)).await;
+					},
+					"restart_while_running" => {
+						let _ = ws_send(&mut ws, &status_msg("restarting", &header)).await;
+					},
+					"die_on_iopub" => {
+						let _ = ws_send(&mut ws, &status_msg("dead", &header)).await;
+					},
 					"ask_input" => {
 						let req_msg = reply_msg(
 							"input_request",
@@ -722,7 +741,7 @@ async fn serve_ws(mut ws: WebSocketStream<TcpStream>, state: Arc<ServerState>) {
 						);
 						let req_header = req_msg.get("header").cloned().unwrap();
 						let _ = ws_send(&mut ws, &req_msg).await;
-						if let Some(Ok(reply)) = ws_next(&mut ws).await
+						if let Some(Ok(reply)) = stencil_net::ws::next(&mut ws).await
 							&& let Some(raw) = reply.as_text()
 							&& let Ok(parsed) = serde_json::from_str::<Value>(raw)
 						{
@@ -786,6 +805,9 @@ async fn serve_ws(mut ws: WebSocketStream<TcpStream>, state: Arc<ServerState>) {
 				}
 			},
 			"complete_request" => {
+				if state.ignore_complete_and_inspect.load(Ordering::Acquire) {
+					continue;
+				}
 				let _ = ws_send(
 					&mut ws,
 					&reply_msg(
@@ -809,6 +831,9 @@ async fn serve_ws(mut ws: WebSocketStream<TcpStream>, state: Arc<ServerState>) {
 				.await;
 			},
 			"inspect_request" => {
+				if state.ignore_complete_and_inspect.load(Ordering::Acquire) {
+					continue;
+				}
 				let _ = ws_send(
 					&mut ws,
 					&reply_msg(
@@ -857,6 +882,7 @@ impl Session {
 		connect_timeout: Duration,
 		write_timeout: Duration,
 		ping_interval: Duration,
+		optional_request_timeout: Duration,
 	) -> Self {
 		let (wake_tx, woken) = flume::unbounded();
 		let wake = Wake::new(move || {
@@ -869,6 +895,7 @@ impl Session {
 			connect_timeout,
 			write_timeout,
 			ping_interval,
+			optional_request_timeout,
 		)
 		.expect("connect with timeouts");
 		Self { kernel, woken, events: Vec::new() }
@@ -928,6 +955,28 @@ fn target_parse_validation_deserialization_and_paths() {
 	let (v6, token) = JupyterTarget::parse("http://[::1]:8888/jupyter/lab?token=abc").unwrap();
 	assert_eq!(v6.url(), "http://[::1]:8888/jupyter");
 	assert_eq!(token.as_deref(), Some("abc"));
+
+	// Explicit /api/jupyter prefix must be preserved, while trailing Jupyter
+	// REST endpoints and UI suffixes under it are still normalized.
+	let (root_target, _) = JupyterTarget::parse("https://example.com").unwrap();
+	let (api_jupyter, tok) =
+		JupyterTarget::parse("https://example.com/api/jupyter/?token=sec").unwrap();
+	assert_eq!(api_jupyter.url(), "https://example.com/api/jupyter");
+	assert_eq!(tok.as_deref(), Some("sec"));
+	assert_ne!(api_jupyter.secret_key(), root_target.secret_key());
+
+	let (api_jupyter_rest, _) =
+		JupyterTarget::parse("https://example.com/api/jupyter/api/kernels/abc").unwrap();
+	assert_eq!(api_jupyter_rest.url(), "https://example.com/api/jupyter");
+
+	let (api_jupyter_lab, _) =
+		JupyterTarget::parse("https://example.com/api/jupyter/lab/tree/nb.ipynb").unwrap();
+	assert_eq!(api_jupyter_lab.url(), "https://example.com/api/jupyter");
+
+	let (explicit_base, explicit_tok) =
+		JupyterTarget::from_base_url("https://example.com/custom/lab/?token=sec#frag").unwrap();
+	assert_eq!(explicit_base.url(), "https://example.com/custom/lab");
+	assert_eq!(explicit_tok.as_deref(), Some("sec"));
 
 	// with_kernel validation.
 	let with_name = v6
@@ -1442,8 +1491,9 @@ fn transient_ws_drop_reconnects_same_kernel_without_replay() {
 }
 
 #[test]
-fn server_confirmed_404_and_unreachable_drop_emit_died_without_delete() {
-	// 1. Server confirms 404 after WS drop -> Died without DELETE.
+fn server_confirmed_404_disarms_cleanup_while_upgrade_failure_keeps_cleanup_armed() {
+	// 1. Server confirms 404 after WS drop -> Died and 0 DELETEs even on
+	//    shutdown.
 	let server = MockServer::start(None);
 	let mut session = Session::connect(&server, None, None);
 	session.wait_for(|events| events.iter().any(|e| matches!(e, Event::Ready(_))));
@@ -1460,24 +1510,28 @@ fn server_confirmed_404_and_unreachable_drop_emit_died_without_delete() {
 		count:   None,
 	}));
 	assert_eq!(session.kernel.status(), Status::Dead);
+	Box::new(session.kernel).shutdown();
 	assert!(server.state.deleted.lock().is_empty());
 
-	// 2. Unreachable probe (503) across retries -> disarms owned cleanup and
-	//    emits Died without DELETE.
+	// 2. GET 200 succeeds (kernel alive) but WS upgrade fails across retries ->
+	//    emits Died, keeps cleanup armed, and subsequent shutdown sends DELETE
+	//    once.
 	let server2 = MockServer::start(None);
 	let mut session2 = Session::connect(&server2, None, None);
 	session2.wait_for(|events| events.iter().any(|e| matches!(e, Event::Ready(_))));
 	server2
 		.state
-		.get_status_override
-		.store(503, Ordering::Release);
+		.reject_ws_upgrade
+		.store(true, Ordering::Release);
 	server2.state.drop_ws_on_exec.store(true, Ordering::Release);
 	let _ = session2
 		.kernel
-		.execute("unreachable_drop", Execute::default());
+		.execute("upgrade_fail_drop", Execute::default());
 	session2.wait_for(|events| events.iter().any(|e| matches!(e, Event::Died { .. })));
 	assert_eq!(session2.kernel.status(), Status::Dead);
 	assert!(server2.state.deleted.lock().is_empty());
+	Box::new(session2.kernel).shutdown();
+	assert_eq!(server2.state.deleted.lock().as_slice(), &["kern-001".to_owned()]);
 }
 
 #[test]
@@ -1562,6 +1616,7 @@ fn handshake_validation_timeout_and_error_redaction() {
 		Duration::from_millis(80),
 		Duration::from_secs(2),
 		Duration::from_secs(30),
+		Duration::from_secs(5),
 	);
 	no_idle_session.wait_for(|events| events.iter().any(|e| matches!(e, Event::Died { .. })));
 	assert_eq!(no_idle_session.kernel.status(), Status::Dead);
@@ -1580,6 +1635,7 @@ fn handshake_validation_timeout_and_error_redaction() {
 		Duration::from_millis(80),
 		Duration::from_secs(2),
 		Duration::from_secs(30),
+		Duration::from_secs(5),
 	);
 	hang_session.wait_for(|events| events.iter().any(|e| matches!(e, Event::Died { .. })));
 	assert_eq!(hang_session.kernel.status(), Status::Dead);
@@ -1647,6 +1703,7 @@ fn keepalive_unanswered_pings_trigger_reconnect() {
 		Duration::from_secs(2),
 		Duration::from_secs(2),
 		Duration::from_millis(40),
+		Duration::from_secs(5),
 	);
 	session.wait_for(|events| events.iter().any(|e| matches!(e, Event::Ready(_))));
 	let before = session.events.len();
@@ -1663,5 +1720,213 @@ fn keepalive_unanswered_pings_trigger_reconnect() {
 			.any(|e| matches!(e, Event::Status(Status::Idle)))
 	});
 	assert!(server.state.ws_connections.load(Ordering::Acquire) >= 2);
+	session.kernel.shutdown();
+}
+
+#[test]
+fn iopub_restarting_recovers_open_ws_and_dead_settles_without_delete() {
+	// 1. status: restarting with WS kept open aborts pending execute, recovers
+	//    on fresh kernel_info_reply + idle, and executes subsequent cells.
+	let server = MockServer::start(None);
+	let mut session = Session::connect(&server, None, None);
+	session.wait_for(|events| events.iter().any(|e| matches!(e, Event::Ready(_))));
+
+	let restart_req = session
+		.kernel
+		.execute("restart_while_running", Execute::default());
+	let after_exec = session.events.len();
+	session.wait_for(|events| {
+		let slice = &events[after_exec..];
+		let Some(starting_idx) = slice
+			.iter()
+			.position(|e| matches!(e, Event::Status(Status::Starting)))
+		else {
+			return false;
+		};
+		slice.iter().any(
+			|e| matches!(e, Event::Done { request, status: Done::Aborted, .. } if *request == restart_req),
+		) && slice[starting_idx..]
+			.iter()
+			.any(|e| matches!(e, Event::Status(Status::Idle)))
+	});
+	assert_eq!(server.state.ws_connections.load(Ordering::Acquire), 1);
+	assert_eq!(session.kernel.status(), Status::Idle);
+
+	let next_req = session.kernel.execute("after_restart", Execute::default());
+	let next_start = session.events.len();
+	session.wait_for(|events| {
+		events[next_start..].iter().any(
+			|e| matches!(e, Event::Done { request, status: Done::Ok, .. } if *request == next_req),
+		)
+	});
+	assert!(session.events[next_start..].contains(&Event::Output {
+		request: next_req,
+		output:  Output::Stream { name: Stream::Stdout, text: "ran:after_restart".to_owned() },
+	}));
+	session.kernel.shutdown();
+
+	// 2. status: dead with WS kept open settles to Died and disarms DELETE.
+	let dead_server = MockServer::start(None);
+	let mut dead_session = Session::connect(&dead_server, None, None);
+	dead_session.wait_for(|events| events.iter().any(|e| matches!(e, Event::Ready(_))));
+	let dead_req = dead_session
+		.kernel
+		.execute("die_on_iopub", Execute::default());
+	dead_session.wait_for(|events| events.iter().any(|e| matches!(e, Event::Died { .. })));
+	assert!(dead_session.events.contains(&Event::Done {
+		request: dead_req,
+		status:  Done::Aborted,
+		count:   None,
+	}));
+	assert_eq!(dead_session.kernel.status(), Status::Dead);
+	Box::new(dead_session.kernel).shutdown();
+	assert!(dead_server.state.deleted.lock().is_empty());
+}
+
+#[test]
+fn reconnect_while_rest_reports_busy_waits_past_connect_timeout() {
+	let server = MockServer::start(None);
+	let mut session = Session::connect_with_timeouts(
+		&server,
+		Duration::from_millis(150),
+		Duration::from_secs(2),
+		Duration::from_secs(30),
+		Duration::from_secs(5),
+	);
+	session.wait_for(|events| events.iter().any(|e| matches!(e, Event::Ready(_))));
+
+	*server.state.get_execution_state.lock() = Some("busy".to_owned());
+	server
+		.state
+		.delay_next_info_ms
+		.store(320, Ordering::Release);
+	server
+		.state
+		.drop_ws_once_on_exec
+		.store(true, Ordering::Release);
+
+	let dropped_req = session.kernel.execute("long_cell", Execute::default());
+	let after_drop = session.events.len();
+
+	// Wait until reconnect enters Busy, then ensure it stays alive past
+	// connect_timeout (150ms) and eventually transitions to Idle when the
+	// delayed kernel_info_reply + idle arrive.
+	session.wait_for(|events| {
+		events[after_drop..]
+			.iter()
+			.any(|e| matches!(e, Event::Status(Status::Busy)))
+	});
+	assert_eq!(session.kernel.status(), Status::Busy);
+
+	session.wait_for(|events| {
+		let slice = &events[after_drop..];
+		let Some(busy_idx) = slice
+			.iter()
+			.position(|e| matches!(e, Event::Status(Status::Busy)))
+		else {
+			return false;
+		};
+		slice.iter().any(
+			|e| matches!(e, Event::Done { request, status: Done::Aborted, .. } if *request == dropped_req),
+		) && slice[busy_idx..]
+			.iter()
+			.any(|e| matches!(e, Event::Status(Status::Idle)))
+	});
+	assert!(
+		!session
+			.events
+			.iter()
+			.any(|e| matches!(e, Event::Died { .. }))
+	);
+	assert_eq!(session.kernel.status(), Status::Idle);
+
+	let next_req = session.kernel.execute("after_busy", Execute::default());
+	let next_start = session.events.len();
+	session.wait_for(|events| {
+		events[next_start..].iter().any(
+			|e| matches!(e, Event::Done { request, status: Done::Ok, .. } if *request == next_req),
+		)
+	});
+	session.kernel.shutdown();
+}
+
+#[test]
+fn ignored_complete_and_inspect_expire_to_empty_and_idle() {
+	let server = MockServer::start(None);
+	server
+		.state
+		.ignore_complete_and_inspect
+		.store(true, Ordering::Release);
+	let mut session = Session::connect_with_timeouts(
+		&server,
+		Duration::from_secs(2),
+		Duration::from_secs(2),
+		Duration::from_secs(30),
+		Duration::from_millis(60),
+	);
+	session.wait_for(|events| events.iter().any(|e| matches!(e, Event::Ready(_))));
+
+	let comp_req = session.kernel.complete("pri", 3);
+	let insp_req = session.kernel.inspect("print", 5, 0);
+	assert_eq!(session.kernel.status(), Status::Busy);
+
+	session.wait_for(|events| {
+		events.iter().any(|e| {
+			matches!(
+				e,
+				Event::Completions { request, completions }
+					if *request == comp_req && *completions == Completions::default()
+			)
+		}) && events.iter().any(|e| {
+			matches!(
+				e,
+				Event::Inspection { request, found: false, data }
+					if *request == insp_req && *data == MimeBundle::default()
+			)
+		})
+	});
+	assert_eq!(session.kernel.status(), Status::Idle);
+	session.kernel.shutdown();
+}
+
+#[test]
+fn execute_reply_error_fallback_emits_output_when_iopub_error_omitted() {
+	let server = MockServer::start(None);
+	let mut session = Session::connect(&server, None, None);
+	session.wait_for(|events| events.iter().any(|e| matches!(e, Event::Ready(_))));
+
+	let req = session
+		.kernel
+		.execute("boom_reply_only", Execute::default());
+	session.wait_for(|events| {
+		events
+			.iter()
+			.any(|e| matches!(e, Event::Done { request, .. } if *request == req))
+	});
+
+	let err_idx = session
+		.events
+		.iter()
+		.position(|e| {
+			matches!(
+				e,
+				Event::Output {
+					request,
+					output: Output::Error { ename, evalue, traceback },
+				} if *request == req
+					&& ename == "RuntimeError"
+					&& evalue == "rate-limited iopub"
+					&& traceback == &vec!["frame 1".to_owned(), "RuntimeError: rate-limited iopub".to_owned()]
+			)
+		})
+		.expect("expected fallback Output::Error from execute_reply");
+	let done_idx = session
+		.events
+		.iter()
+		.position(
+			|e| matches!(e, Event::Done { request, status: Done::Error, .. } if *request == req),
+		)
+		.expect("expected Done::Error");
+	assert!(err_idx < done_idx);
 	session.kernel.shutdown();
 }

@@ -1989,7 +1989,7 @@ pub fn connect_jupyter(app: &mut Tern, id: u64, anchor: NodeId, current: &str) {
 			.class("tn-rename-in")
 			.walk(true),
 	);
-	ui.set_attr(url_input, "placeholder", "http://host:8888");
+	ui.set_attr(url_input, "placeholder", "https://host:8888");
 	let token_input = ui.mount_component::<InlineEdit>(
 		token_slot,
 		InlineEdit::default()
@@ -2253,6 +2253,26 @@ fn rename_commit(app: &mut Tern, pop: NodeId, name: &str) {
 	rename_cancel(app, pop);
 }
 
+/// Whether `url` uses plain `http://` targeting a loopback address
+/// (`localhost`, `127.0.0.1`, or `[::1]`).
+#[cfg(desktop)]
+fn is_loopback_http(url: &str) -> bool {
+	let Ok(parsed) = url::Url::parse(url) else {
+		return false;
+	};
+	if !parsed.scheme().eq_ignore_ascii_case("http") {
+		return false;
+	}
+	match parsed.host() {
+		Some(url::Host::Domain(host)) => {
+			host.eq_ignore_ascii_case("localhost") || host.eq_ignore_ascii_case("localhost.")
+		},
+		Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+		Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+		None => false,
+	}
+}
+
 /// Applies a submitted remote Jupyter Server URL and optional token.
 #[cfg(desktop)]
 fn apply_jupyter(app: &mut Tern, id: u64, url: &str, token: &str) {
@@ -2265,6 +2285,17 @@ fn apply_jupyter(app: &mut Tern, id: u64, url: &str, token: &str) {
 			let resolved = (!token.trim().is_empty())
 				.then(|| token.trim().to_owned())
 				.or(url_token);
+			if resolved.is_some()
+				&& target.url().starts_with("http://")
+				&& !is_loopback_http(target.url())
+			{
+				stencil_kit::toast_level(
+					&mut app.ui,
+					stencil_kit::ToastLevel::Warning,
+					&stencil_i18n::tr!("blocks.notebook.insecure_jupyter_http"),
+					&stencil_i18n::tr!("blocks.notebook.insecure_jupyter_http_detail"),
+				);
+			}
 			super::notebook::set_jupyter(app, id, target, resolved);
 		},
 		Err(why) => {
@@ -2470,5 +2501,34 @@ mod tests {
 			assert!(!stripped.contains("sec"), "secret leaked in {stripped:?} for {raw:?}");
 			assert!(!stripped.to_ascii_lowercase().contains("token="), "raw={raw}");
 		}
+	}
+
+	#[test]
+	#[cfg(desktop)]
+	fn loopback_http_detection_allows_local_and_warns_only_remote_http_with_token() {
+		assert!(super::is_loopback_http("http://localhost:8888"));
+		assert!(super::is_loopback_http("http://127.0.0.1:8888"));
+		assert!(super::is_loopback_http("http://[::1]:8888"));
+		assert!(!super::is_loopback_http("http://remote.example.com:8888"));
+		assert!(!super::is_loopback_http("https://localhost:8888"));
+		assert!(!super::is_loopback_http("https://remote.example.com:8888"));
+
+		let (mut app, id, _) = typing();
+		// Loopback http:// with token stays silent.
+		super::apply_jupyter(&mut app, id, "http://127.0.0.1:8888", "tok");
+		app.render();
+		assert!(app.ui.query_all(".toast.warn").unwrap().is_empty());
+
+		// Non-loopback http:// with token shows a non-blocking warning toast.
+		super::apply_jupyter(&mut app, id, "http://remote.example.com:8888", "tok");
+		app.render();
+		let toasts = app.ui.query_all(".toast.warn").unwrap();
+		assert!(!toasts.is_empty());
+		let text: String = toasts
+			.iter()
+			.map(|&n| app.ui.text_content(n))
+			.collect::<Vec<_>>()
+			.join("\n");
+		assert!(text.contains("unencrypted HTTP"), "toast text: {text:?}");
 	}
 }

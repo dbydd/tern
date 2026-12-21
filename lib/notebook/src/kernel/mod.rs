@@ -119,13 +119,34 @@ impl<'de> Deserialize<'de> for JupyterTarget {
 }
 
 impl JupyterTarget {
+	/// Parses an explicit Jupyter Server base URL, separating any `?token=...`
+	/// secret from the sanitized target.
+	///
+	/// Strips query parameters, fragments, and trailing slashes while validating
+	/// the scheme, host, and absence of embedded credentials, and NEVER strips
+	/// path segments.
+	///
+	/// # Errors
+	/// Returns an error message (never containing the input's credentials,
+	/// query string, or token) if the URL is empty, malformed, contains embedded
+	/// credentials, uses a scheme other than `http` or `https`, or lacks a
+	/// host.
+	pub fn from_base_url(raw: &str) -> Result<(Self, Option<String>), String> {
+		let (parsed, token) = parse_validated_url(raw)?;
+		let url = parsed.as_str().trim_end_matches('/').to_owned();
+		Ok((Self { url, kernel_name: None, kernel_id: None }, token))
+	}
+
 	/// Parses a user-supplied Jupyter Server URL, separating any `?token=...`
 	/// secret from the sanitized target.
 	///
-	/// Strips query parameters, fragments, trailing slashes, and browser UI or
-	/// REST API suffixes (`/lab`, `/lab/...`, `/tree`, `/tree/...`,
-	/// `/notebooks/...`, `/api/...`) while preserving custom base prefixes such
-	/// as `/user/alice` or `/jupyter`.
+	/// Strips query parameters, fragments, trailing slashes, browser UI
+	/// suffixes (`/lab`, `/lab/...`, `/tree`, `/tree/...`, `/notebooks/...`),
+	/// and known Jupyter REST API suffixes (`/api/kernels/...`,
+	/// `/api/kernelspecs/...`, `/api/sessions/...`, `/api/contents/...`,
+	/// `/api/status/...`, `/api/terminals/...`, `/api/config/...`) while
+	/// preserving custom base prefixes such as `/user/alice`, `/jupyter`, or
+	/// `/api/jupyter`.
 	///
 	/// # Errors
 	/// Returns an error message (never containing the input's credentials,
@@ -133,31 +154,10 @@ impl JupyterTarget {
 	/// credentials, uses a scheme other than `http` or `https`, or lacks a
 	/// host.
 	pub fn parse(raw: &str) -> Result<(Self, Option<String>), String> {
-		let trimmed = raw.trim();
-		if trimmed.is_empty() {
-			return Err("Jupyter Server URL is empty".to_owned());
-		}
-		let mut parsed =
-			url::Url::parse(trimmed).map_err(|_| "invalid Jupyter Server URL".to_owned())?;
-		if !matches!(parsed.scheme(), "http" | "https") {
-			return Err(format!(
-				"unsupported Jupyter Server URL scheme {:?}; expected http or https",
-				parsed.scheme()
-			));
-		}
-		if !parsed.username().is_empty() || parsed.password().is_some() {
-			return Err("Jupyter Server URL must not include embedded credentials".to_owned());
-		}
-		if parsed.host_str().is_none_or(str::is_empty) {
-			return Err("Jupyter Server URL must include a host".to_owned());
-		}
-		let token = parsed
-			.query_pairs()
-			.find(|(key, _)| key == "token")
-			.map(|(_, value)| value.into_owned())
-			.filter(|value| !value.is_empty());
-		parsed.set_query(None);
-		parsed.set_fragment(None);
+		const REST_ENDPOINTS: &[&str] =
+			&["kernels", "kernelspecs", "sessions", "contents", "status", "terminals", "config"];
+
+		let (mut parsed, token) = parse_validated_url(raw)?;
 		let segments: Vec<&str> = parsed
 			.path()
 			.split('/')
@@ -165,7 +165,16 @@ impl JupyterTarget {
 			.collect();
 		let cut = segments.iter().enumerate().position(|(i, segment)| {
 			let is_user_name = i > 0 && segments[i - 1] == "user";
-			!is_user_name && matches!(*segment, "lab" | "tree" | "notebooks" | "api")
+			if is_user_name {
+				return false;
+			}
+			match *segment {
+				"lab" | "tree" | "notebooks" => true,
+				"api" => segments
+					.get(i + 1)
+					.is_some_and(|next| REST_ENDPOINTS.contains(next)),
+				_ => false,
+			}
 		});
 		let base_segments = cut.map_or(segments.as_slice(), |index| &segments[..index]);
 		let base_path = if base_segments.is_empty() {
@@ -251,6 +260,35 @@ impl JupyterTarget {
 	pub fn secret_key(&self) -> String {
 		format!("jupyter.{:016x}", stencil_hash::stable_hash(self.url.as_bytes()))
 	}
+}
+
+fn parse_validated_url(raw: &str) -> Result<(url::Url, Option<String>), String> {
+	let trimmed = raw.trim();
+	if trimmed.is_empty() {
+		return Err("Jupyter Server URL is empty".to_owned());
+	}
+	let mut parsed =
+		url::Url::parse(trimmed).map_err(|_| "invalid Jupyter Server URL".to_owned())?;
+	if !matches!(parsed.scheme(), "http" | "https") {
+		return Err(format!(
+			"unsupported Jupyter Server URL scheme {:?}; expected http or https",
+			parsed.scheme()
+		));
+	}
+	if !parsed.username().is_empty() || parsed.password().is_some() {
+		return Err("Jupyter Server URL must not include embedded credentials".to_owned());
+	}
+	if parsed.host_str().is_none_or(str::is_empty) {
+		return Err("Jupyter Server URL must include a host".to_owned());
+	}
+	let token = parsed
+		.query_pairs()
+		.find(|(key, _)| key == "token")
+		.map(|(_, value)| value.into_owned())
+		.filter(|value| !value.is_empty());
+	parsed.set_query(None);
+	parsed.set_fragment(None);
+	Ok((parsed, token))
 }
 
 pub(crate) fn validate_kernel_id_str(kernel_id: &str) -> Result<(), String> {

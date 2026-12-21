@@ -30,14 +30,13 @@ stencil-cfg.workspace = true
 
 [target.'cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))'.dependencies]
 flume.workspace = true
-futures-core.workspace = true
-futures-sink.workspace = true
 http.workspace = true
 jiff.workspace = true
 parking_lot.workspace = true
 rustls.workspace = true
 rustls-platform-verifier.workspace = true
 sha2.workspace = true
+stencil-net = { workspace = true, default-features = false }
 # `console::windowless`: the interpreter starts without a console window on
 # Windows; `process::signal_group`: interrupting the kernel's process group;
 # `user::Env`: the home directory interpreters are found under; `path::which`:
