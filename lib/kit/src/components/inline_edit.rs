@@ -61,6 +61,7 @@ pub struct InlineEdit<A: 'static = ()> {
 	class:          String,
 	selection:      InlineSelection,
 	focus_on_mount: bool,
+	secret:         bool,
 	walk:           bool,
 	_marker:        PhantomData<fn() -> A>,
 }
@@ -73,6 +74,7 @@ impl<A: 'static> Default for InlineEdit<A> {
 			class:          String::new(),
 			selection:      InlineSelection::All,
 			focus_on_mount: true,
+			secret:         false,
 			walk:           false,
 			_marker:        PhantomData,
 		}
@@ -116,6 +118,13 @@ impl<A: 'static> InlineEdit<A> {
 		self
 	}
 
+	/// Renders the field as a masked password input (`type="password"`).
+	#[must_use]
+	pub const fn secret(mut self, secret: bool) -> Self {
+		self.secret = secret;
+		self
+	}
+
 	/// Enables Tab / Shift+Tab field-walk emission ([`InlineEditAction::Move`]).
 	#[must_use]
 	pub const fn walk(mut self, walk: bool) -> Self {
@@ -143,7 +152,7 @@ impl<A: 'static> InlineEdit<A> {
 		for class in self.class.split_whitespace() {
 			ui.add_class(input, class);
 		}
-		ui.set_attr(input, "type", "text");
+		ui.set_attr(input, "type", if self.secret { "password" } else { "text" });
 		ui.set_attr(input, "spellcheck", "false");
 		ui.set_attr(input, "aria-label", self.label.clone());
 		ui.append(parent, input);
