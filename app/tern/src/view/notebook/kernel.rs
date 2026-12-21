@@ -23,12 +23,12 @@ use stencil_i18n::tr;
 use stencil_kit::{MenuItem, ToastLevel};
 use stencil_math::Vec2;
 #[cfg(desktop)]
-use stencil_notebook::kernel::Kernel;
+use stencil_notebook::kernel::{JupyterKernel, JupyterSpec, Kernel};
 use stencil_notebook::{
 	CellKind, MimeBundle,
 	kernel::{
-		Completions, Done, Engine, Event as KernelEvent, Execute, FigureFormat, Info, RequestId,
-		Status, Variable,
+		Completions, Done, Engine, Event as KernelEvent, Execute, FigureFormat, Info, JupyterTarget,
+		RequestId, Status, Variable,
 	},
 	python::Interpreter,
 };
@@ -68,6 +68,20 @@ pub const fn runs_here(host: HostId) -> bool {
 /// Why block `id`'s cells can't run, as a bar shows it (title, detail):
 /// a phone or tablet's own notebook, or a host running an older Tern.
 pub fn note(app: &Tern, id: u64) -> Option<(String, String)> {
+	if app
+		.session
+		.pane(id)
+		.and_then(Pane::notebook)
+		.is_some_and(|b| b.jupyter.is_some())
+	{
+		#[cfg(desktop)]
+		return None;
+		#[cfg(not(desktop))]
+		return Some((
+			tr!("blocks.notebook.remote_jupyter_requires_desktop").into_owned(),
+			tr!("blocks.notebook.remote_jupyter_requires_desktop_detail").into_owned(),
+		));
+	}
 	let host = host_of(id);
 	if runs_here(host) {
 		return None;
@@ -153,9 +167,18 @@ pub struct Input {
 	pub password: bool,
 }
 
-/// A started kernel and the interpreter it runs.
+/// Where a locally started kernel came from.
 #[cfg(desktop)]
-type Started = Result<(Kernel, PathBuf), String>;
+enum KernelSource {
+	/// A local Python interpreter.
+	Local(PathBuf),
+	/// A remote Jupyter Server target.
+	Jupyter(JupyterTarget),
+}
+
+/// A started kernel and its source.
+#[cfg(desktop)]
+type Started = Result<(Box<dyn Engine>, KernelSource), String>;
 
 /// A kernel start in progress.
 enum Starting {
@@ -171,44 +194,70 @@ enum Starting {
 	Attach(NotebookRequest),
 }
 
+/// A staged remote Jupyter connection verifying its handshake before
+/// replacing the block's active kernel, session, and persisted credentials.
+#[cfg(desktop)]
+struct CandidateJupyter {
+	attempt:  u64,
+	target:   JupyterTarget,
+	token:    Option<String>,
+	rx:       Option<flume::Receiver<Started>>,
+	kernel:   Option<Box<dyn Engine>>,
+	buffered: Vec<KernelEvent>,
+}
+
 /// One block's kernel and what waits on it.
 #[derive(Default)]
 pub struct Runner {
 	/// Changes whenever this kernel shuts down, invalidating waits for old runs.
-	pub epoch:       u64,
+	pub epoch: u64,
+	/// Monotonic id for staged Jupyter connection attempts.
+	pub(super) connect_seq: u64,
+	/// Staged Jupyter connection awaiting handshake before commit.
+	#[cfg(desktop)]
+	candidate: Option<CandidateJupyter>,
+	/// The attempt id of the most recently committed Jupyter connection.
+	#[cfg(desktop)]
+	pub(super) connected_attempt: Option<u64>,
+	/// Error from a failed staged Jupyter connection `(attempt, message)`.
+	#[cfg(desktop)]
+	pub(super) connect_error: Option<(u64, String)>,
 	/// The kernel, once started.
-	kernel:          Option<Box<dyn Engine>>,
+	kernel: Option<Box<dyn Engine>>,
 	/// A start in progress.
-	starting:        Option<Starting>,
+	starting: Option<Starting>,
 	/// The kernel session with the block's host's daemon (blocks on
 	/// other hosts).
-	session:         Option<Arc<NotebookSession>>,
+	session: Option<Arc<NotebookSession>>,
 	/// Starts on the host given up on whose answers are still to come.
-	stale:           u32,
+	stale: u32,
 	/// Where the interpreter picker opens once the list arrives, and the
 	/// chip when a click on it asked (the chip toggles the picker).
-	picking:         Option<(Vec2, Option<NodeId>)>,
+	picking: Option<(Vec2, Option<NodeId>)>,
 	/// This machine's interpreter listing on a worker.
 	#[cfg(desktop)]
-	listing:         Option<flume::Receiver<Vec<Interpreter>>>,
+	listing: Option<flume::Receiver<Vec<Interpreter>>>,
 	/// The interpreter the kernel runs (or is starting).
-	pub python:      Option<PathBuf>,
+	pub python: Option<PathBuf>,
+	/// The remote Jupyter Server target the kernel connects to (or is
+	/// connecting to).
+	pub jupyter: Option<JupyterTarget>,
 	/// What the kernel reported about itself.
-	pub info:        Option<Info>,
+	pub info: Option<Info>,
 	/// Its last status.
-	status:          Option<Status>,
+	status: Option<Status>,
 	/// It died twice, or couldn't start: the reason.
-	pub dead:        Option<String>,
+	pub dead: Option<String>,
 	/// It died once and was restarted by itself.
-	restarted:       bool,
+	restarted: bool,
 	/// Cells to run once the kernel is up.
-	waiting:         Vec<u32>,
+	waiting: Vec<u32>,
 	/// Execute requests by the cell they run.
-	requests:        HashMap<RequestId, u32>,
+	requests: HashMap<RequestId, u32>,
 	/// When the running request started (the kernel's `Started`).
-	started:         HashMap<RequestId, Instant>,
+	started: HashMap<RequestId, Instant>,
 	/// The kernel's question for input.
-	pub input:       Option<Input>,
+	pub input: Option<Input>,
 	/// The last completions (the side tools read them).
 	pub completions: Option<(RequestId, Completions)>,
 	/// Inspections answered since the side tools last took them: the
@@ -216,15 +265,15 @@ pub struct Runner {
 	pub inspections: Vec<(RequestId, bool, MimeBundle)>,
 	/// Cells asking for their next input (`set_next_input`, `%load`) since
 	/// the view last applied them: the cell, the text, replace.
-	pub set_inputs:  Vec<(u32, String, bool)>,
+	pub set_inputs: Vec<(u32, String, bool)>,
 	/// The last variables listing.
-	pub variables:   Option<(RequestId, Vec<Variable>)>,
+	pub variables: Option<(RequestId, Vec<Variable>)>,
 	/// A variable's value shown on its own (the phone's Variables sheet
 	/// pushes it): evaluated without a count or history.
-	pub peek:        Option<Peek>,
+	pub peek: Option<Peek>,
 	/// How many cell runs ended in an error (the phone plays the error
 	/// haptic as it grows).
-	pub failures:    u64,
+	pub failures: u64,
 }
 
 /// A variable's value the kernel evaluates on its own ([`peek`]).
@@ -306,10 +355,17 @@ impl Runner {
 		let label = self.info.as_ref().map_or_else(
 			|| {
 				self
-					.python
-					.as_deref()
-					.and_then(Path::file_name)
-					.map_or_else(|| String::from("Python"), |n| n.to_string_lossy().into_owned())
+					.jupyter
+					.as_ref()
+					.map(JupyterTarget::display_label)
+					.or_else(|| {
+						self
+							.python
+							.as_deref()
+							.and_then(Path::file_name)
+							.map(|n| n.to_string_lossy().into_owned())
+					})
+					.unwrap_or_else(|| String::from("Python"))
 			},
 			label,
 		);
@@ -348,15 +404,47 @@ impl Runner {
 			},
 			"label": label,
 			"python": self.python.as_ref().map(|p| p.to_string_lossy().into_owned()),
+			"jupyter": self.jupyter.as_ref().map(|j| j.url().to_owned()),
 			"version": self.info.as_ref().map(|i| i.version.clone()),
 			"implementation": self.info.as_ref().map(|i| i.implementation.clone()),
 			"env": self.info.as_ref().and_then(|i| i.env_name.clone()),
-			"pid": self.info.as_ref().map(|i| i.pid),
+			"pid": self.info.as_ref().map(|i| i.pid).filter(|&p| p != 0),
 			"waiting": self.waiting.len(),
 			"running": self.requests.len(),
 			"input": self.input.as_ref().map(|i| json!({ "prompt": i.prompt, "password": i.password })),
 			"dead": self.dead,
 		})
+	}
+
+	/// Whether a staged Jupyter connection is currently in flight.
+	const fn has_candidate(&self) -> bool {
+		#[cfg(desktop)]
+		{
+			self.candidate.is_some()
+		}
+		#[cfg(not(desktop))]
+		{
+			false
+		}
+	}
+
+	/// Cancels any staged Jupyter connection and invalidates awaits for it.
+	pub(super) fn cancel_candidate(&mut self) {
+		self.connect_seq = self.connect_seq.wrapping_add(1);
+		#[cfg(desktop)]
+		{
+			self.candidate = None;
+			self.connect_error = None;
+			self.connected_attempt = None;
+		}
+	}
+
+	/// Drops any host daemon kernel session and clears its stale-reply counter.
+	fn release_session(&mut self) {
+		if let Some(session) = self.session.take() {
+			session.send(&NotebookRequest::Shutdown);
+		}
+		self.stale = 0;
 	}
 
 	/// Ends the kernel (gracefully: off the UI thread here, a `Shutdown`
@@ -386,6 +474,9 @@ impl Runner {
 		self.started.clear();
 		self.input = None;
 		self.peek = None;
+		self.variables = None;
+		self.completions = None;
+		self.inspections.clear();
 	}
 }
 
@@ -437,6 +528,10 @@ fn folder(app: &Tern, id: u64) -> PathBuf {
 /// host's daemon; [`poll`] takes it. A block whose host can't run it
 /// gets the reason as a death.
 pub fn start(app: &mut Tern, id: u64) {
+	start_with_restart(app, id, false);
+}
+
+fn start_with_restart(app: &mut Tern, id: u64, restart_attached: bool) {
 	if app.session.pane(id).and_then(Pane::notebook).is_none()
 		|| app
 			.stage
@@ -445,12 +540,27 @@ pub fn start(app: &mut Tern, id: u64) {
 	{
 		return;
 	}
-	let chosen = chosen(app, id);
+	let remote = app
+		.session
+		.pane(id)
+		.and_then(Pane::notebook)
+		.and_then(|b| b.jupyter.clone());
+	if let Some(target) = remote {
+		#[cfg(desktop)]
+		start_jupyter(app, id, target, restart_attached);
+		#[cfg(not(desktop))]
+		{
+			let _ = (target, restart_attached);
+			on_death(app, id, &tr!("blocks.notebook.remote_jupyter_requires_desktop"), false);
+		}
+		return;
+	}
 	let figure_format = match app.session.settings.notebook.figure_format {
 		FigureSetting::Png => FigureFormat::Png,
 		FigureSetting::Retina => FigureFormat::Retina,
 		FigureSetting::Svg => FigureFormat::Svg,
 	};
+	let chosen = chosen(app, id);
 	if let Some(why) = cant_start(app, id) {
 		on_death(app, id, &why, false);
 		return;
@@ -524,10 +634,13 @@ fn start_here(
 	view.kernel.starting = Some(Starting::Here(rx));
 	view.kernel.dead = None;
 	view.kernel.python.clone_from(&chosen);
+	view.kernel.jupyter = None;
 	tracing::info!(id, python = ?chosen, cwd = %cwd.display(), "starting notebook kernel");
 	let worker = move || {
-		let started = host::start(chosen, &cwd, figure_format, wake.clone())
-			.map(|(process, python)| (Kernel::from(process), python));
+		let started =
+			host::start(chosen, &cwd, figure_format, wake.clone()).map(|(process, python)| {
+				(Box::new(Kernel::from(process)) as Box<dyn Engine>, KernelSource::Local(python))
+			});
 		let _ = tx.send(started);
 		wake.wake();
 	};
@@ -535,13 +648,115 @@ fn start_here(
 		stencil_thread::Builder::new("notebook-kernel-start", stencil_thread::Qos::User).spawn(worker)
 	{
 		view.kernel.starting = None;
-		view.kernel.dead = Some(e.to_string());
+		on_death(app, id, &e.to_string(), false);
 	}
+}
+
+/// Connects block `id`'s kernel to remote Jupyter target `target` on a worker.
+#[cfg(desktop)]
+fn start_jupyter(app: &mut Tern, id: u64, target: JupyterTarget, restart_attached: bool) {
+	let cached_token = app
+		.notebooks
+		.jupyter_tokens
+		.get(&target.secret_key())
+		.cloned();
+	let ephemeral = app.session.is_ephemeral();
+	let secrets = (!ephemeral && cached_token.is_none()).then(stencil_secrets::secrets);
+	let wake = app.notebooks.wake();
+	let Some(view) = app
+		.stage
+		.registered_mut::<crate::view::notebook::NotebookView>(id)
+	else {
+		return;
+	};
+	let (tx, rx) = flume::bounded(1);
+	view.kernel.starting = Some(Starting::Here(rx));
+	view.kernel.dead = None;
+	view.kernel.python = None;
+	view.kernel.jupyter = Some(target.clone());
+	tracing::info!(
+		id,
+		url = %target.url(),
+		kernel_name = ?target.kernel_name(),
+		kernel_id = ?target.kernel_id(),
+		restart_attached,
+		"connecting to remote jupyter kernel"
+	);
+	let worker = move || {
+		let token = cached_token.or_else(|| {
+			let key = target.secret_key();
+			match secrets.as_ref()?.get(&key) {
+				Ok(Some(bytes)) => String::from_utf8(bytes).ok(),
+				Ok(None) => None,
+				Err(err) => {
+					tracing::warn!(account = %key, error = %err, "could not read jupyter token");
+					None
+				},
+			}
+		});
+		let spec = JupyterSpec { target: target.clone(), token };
+		let started = if restart_attached && target.is_attached() {
+			stencil_notebook::kernel::restart_remote(&spec)
+		} else {
+			Ok(())
+		}
+		.and_then(|()| JupyterKernel::connect(spec, wake.clone()))
+		.map(|kernel| (Box::new(kernel) as Box<dyn Engine>, KernelSource::Jupyter(target)))
+		.map_err(|err| err.to_string());
+		let _ = tx.send(started);
+		wake.wake();
+	};
+	if let Err(e) =
+		stencil_thread::Builder::new("notebook-jupyter-connect", stencil_thread::Qos::User)
+			.spawn(worker)
+	{
+		view.kernel.starting = None;
+		on_death(app, id, &e.to_string(), false);
+	}
+}
+
+/// Synchronizes a notebook block's kernel runner with the session's target
+/// (`block.jupyter`), tearing down any live or pending kernel/session and
+/// resetting cells when the target changed across windows.
+pub(super) fn sync_target(
+	view: &mut super::NotebookView,
+	block: &crate::session::notebook::NotebookBlock,
+) {
+	if view.kernel.jupyter == block.jupyter {
+		return;
+	}
+	let has_active_cells = view
+		.model
+		.as_ref()
+		.is_some_and(|m| m.cells.iter().any(|c| c.run != Run::Idle));
+	if view.kernel.started()
+		|| view.kernel.session.is_some()
+		|| view.kernel.has_candidate()
+		|| has_active_cells
+	{
+		view.kernel.shutdown();
+		view.kernel.release_session();
+		view.kernel.dead = None;
+		view.kernel.restarted = false;
+		view.kernel.python = None;
+		view.kernel.cancel_candidate();
+		if let Some(model) = &mut view.model {
+			for cell in &mut model.cells {
+				cell.run = Run::Idle;
+			}
+		}
+	} else {
+		view.kernel.dead = None;
+		view.kernel.restarted = false;
+		view.kernel.python = None;
+	}
+	view.kernel.jupyter.clone_from(&block.jupyter);
 }
 
 /// Runs the cells keyed `keys` of block `id`, in order: code cells go to
 /// the kernel (started if it isn't), markdown cells render, raw cells stay.
 pub fn run(app: &mut Tern, id: u64, keys: &[u32]) {
+	let block = app.session.pane(id).and_then(Pane::notebook).cloned();
 	let stop_on_error = app.session.settings.notebook.stop_on_error;
 	let mut needs_start = false;
 	{
@@ -551,6 +766,9 @@ pub fn run(app: &mut Tern, id: u64, keys: &[u32]) {
 		else {
 			return;
 		};
+		if let Some(block) = &block {
+			sync_target(view, block);
+		}
 		let Some(model) = &mut view.model else {
 			return;
 		};
@@ -593,6 +811,7 @@ pub fn run(app: &mut Tern, id: u64, keys: &[u32]) {
 
 /// Sends the cells waiting for block `id`'s kernel, once it is up.
 fn send_waiting(app: &mut Tern, id: u64, stop_on_error: bool) {
+	let block = app.session.pane(id).and_then(Pane::notebook).cloned();
 	let record = app.session.settings.notebook.record_timing;
 	let Some(view) = app
 		.stage
@@ -600,6 +819,9 @@ fn send_waiting(app: &mut Tern, id: u64, stop_on_error: bool) {
 	else {
 		return;
 	};
+	if let Some(block) = &block {
+		sync_target(view, block);
+	}
 	let (Some(kernel), Some(model)) = (view.kernel.kernel.as_mut(), view.model.as_mut()) else {
 		return;
 	};
@@ -634,19 +856,142 @@ fn stamp(cell: &mut super::model::Cell, what: &str) {
 	}
 }
 
+/// Advances a staged Jupyter connection attempt and commits it once `Ready`
+/// arrives, leaving the existing kernel, session, and credentials untouched on
+/// failure. Returns `(landed, started_now)`.
+#[cfg(desktop)]
+fn poll_candidate(app: &mut Tern, id: u64, record: bool) -> (bool, bool) {
+	let mut landed = false;
+	let mut candidate_ready = false;
+	let mut candidate_failed: Option<(u64, String)> = None;
+	let mut committed: Option<(JupyterTarget, Option<String>)> = None;
+	{
+		let Some(view) = app
+			.stage
+			.registered_mut::<crate::view::notebook::NotebookView>(id)
+		else {
+			return (false, false);
+		};
+		if let Some(candidate) = &mut view.kernel.candidate {
+			if let Some(rx) = &candidate.rx {
+				match rx.try_recv() {
+					Ok(Ok((kernel, _))) => {
+						candidate.rx = None;
+						candidate.kernel = Some(kernel);
+						landed = true;
+					},
+					Ok(Err(msg)) => {
+						candidate_failed = Some((candidate.attempt, msg));
+						landed = true;
+					},
+					Err(flume::TryRecvError::Disconnected) => {
+						candidate_failed = Some((
+							candidate.attempt,
+							tr!("blocks.notebook.kernel_startup_interrupted").into_owned(),
+						));
+						landed = true;
+					},
+					Err(flume::TryRecvError::Empty) => {},
+				}
+			}
+			if candidate_failed.is_none()
+				&& let Some(kernel) = candidate.kernel.as_mut()
+			{
+				let events = kernel.events();
+				landed |= !events.is_empty();
+				for event in events {
+					if let KernelEvent::Died { code, message } = event {
+						candidate_ready = false;
+						candidate_failed = Some((candidate.attempt, death_message(code, message)));
+						break;
+					}
+					if matches!(event, KernelEvent::Ready(_)) {
+						candidate_ready = true;
+					}
+					candidate.buffered.push(event);
+				}
+			}
+		}
+		if let Some((attempt, msg)) = &candidate_failed {
+			view.kernel.candidate = None;
+			view.kernel.connect_error = Some((*attempt, msg.clone()));
+		} else if candidate_ready
+			&& let Some(candidate) = view.kernel.candidate.take()
+			&& let Some(kernel) = candidate.kernel
+		{
+			view.kernel.shutdown();
+			view.kernel.release_session();
+			if let Some(model) = &mut view.model {
+				for cell in &mut model.cells {
+					cell.run = Run::Idle;
+				}
+			}
+			let status = kernel.status();
+			view.kernel.kernel = Some(kernel);
+			view.kernel.jupyter = Some(candidate.target.clone());
+			view.kernel.python = None;
+			view.kernel.dead = None;
+			view.kernel.restarted = false;
+			view.kernel.connected_attempt = Some(candidate.attempt);
+			view.kernel.status = Some(status);
+			for event in candidate.buffered {
+				let _ = apply(view, event, record);
+			}
+			committed = Some((candidate.target, candidate.token));
+		}
+	}
+	if let Some((_, msg)) = candidate_failed {
+		let tail: String = {
+			let lines: Vec<&str> = msg.trim().lines().collect();
+			lines[lines.len().saturating_sub(3)..].join("\n")
+		};
+		stencil_kit::toast_level(
+			&mut app.ui,
+			ToastLevel::Error,
+			&tr!("blocks.notebook.the_kernel_didn_t_start"),
+			&tail,
+		);
+		return (landed, false);
+	}
+	if let Some((target, token)) = committed {
+		app.session.set_notebook_jupyter(id, Some(target.clone()));
+		if let Some(tok) = token {
+			let key = target.secret_key();
+			app.notebooks
+				.jupyter_tokens
+				.insert(key.clone(), tok.clone());
+			if !app.session.is_ephemeral() {
+				store_jupyter_secret(&mut app.notebooks, key, tok);
+			}
+		}
+		return (landed, true);
+	}
+	(landed, false)
+}
+
 /// Takes block `id`'s finished start and drains its kernel's events into
 /// the cells; whether anything landed.
 pub fn poll(app: &mut Tern, id: u64) -> bool {
-	connect(app, id);
 	let stop_on_error = app.session.settings.notebook.stop_on_error;
 	let record = app.session.settings.notebook.record_timing;
 	let mut landed = false;
 	let mut died = None;
 	let mut started_now = false;
 	#[cfg(desktop)]
+	{
+		let (cand_landed, cand_started) = poll_candidate(app, id, record);
+		landed |= cand_landed;
+		started_now |= cand_started;
+	}
+	connect(app, id);
+	#[cfg(desktop)]
 	listed(app, id);
 	{
 		let Tern { session, stage, .. } = &mut *app;
+		let wants_jupyter = session
+			.pane(id)
+			.and_then(Pane::notebook)
+			.is_some_and(|b| b.jupyter.is_some());
 		let Some(view) = stage.registered_mut::<crate::view::notebook::NotebookView>(id) else {
 			return false;
 		};
@@ -657,6 +1002,9 @@ pub fn poll(app: &mut Tern, id: u64) -> bool {
 		for reply in replies {
 			match reply {
 				NotebookReply::Started(result) => {
+					if wants_jupyter {
+						continue;
+					}
 					if view.kernel.stale > 0 {
 						view.kernel.stale -= 1;
 						continue;
@@ -679,6 +1027,9 @@ pub fn poll(app: &mut Tern, id: u64) -> bool {
 					}
 				},
 				NotebookReply::Attached { running: Some(running) } => {
+					if wants_jupyter {
+						continue;
+					}
 					// A parked kernel picked up (a reloaded tab): unless one
 					// runs or starts already. A start waiting on this answer
 					// takes it instead, and its cells run there.
@@ -715,23 +1066,41 @@ pub fn poll(app: &mut Tern, id: u64) -> bool {
 			view.kernel.starting = Some(Starting::Host);
 		}
 		#[cfg(desktop)]
-		if let Some(Starting::Here(rx)) = &view.kernel.starting
-			&& let Ok(result) = rx.try_recv()
-		{
-			view.kernel.starting = None;
-			landed = true;
-			match result {
-				Ok((kernel, python)) => {
-					tracing::info!(id, pid = ?kernel.pid(), python = %python.display(), "notebook kernel started");
-					view.kernel.python = Some(python);
-					view.kernel.status = Some(kernel.status());
-					view.kernel.kernel = Some(Box::new(kernel));
-					started_now = true;
+		if let Some(Starting::Here(rx)) = &view.kernel.starting {
+			match rx.try_recv() {
+				Ok(result) => {
+					view.kernel.starting = None;
+					landed = true;
+					match result {
+						Ok((kernel, source)) => {
+							match source {
+								KernelSource::Local(python) => {
+									tracing::info!(id, pid = ?kernel.pid(), python = %python.display(), "notebook kernel started");
+									view.kernel.python = Some(python);
+									view.kernel.jupyter = None;
+								},
+								KernelSource::Jupyter(target) => {
+									tracing::info!(id, url = %target.url(), "remote jupyter kernel connected");
+									view.kernel.jupyter = Some(target);
+									view.kernel.python = None;
+								},
+							}
+							view.kernel.status = Some(kernel.status());
+							view.kernel.kernel = Some(kernel);
+							started_now = true;
+						},
+						Err(message) => {
+							tracing::warn!(id, error = %message, "notebook kernel didn't start");
+							died = Some((message, false));
+						},
+					}
 				},
-				Err(message) => {
-					tracing::warn!(id, error = %message, "notebook kernel didn't start");
-					died = Some((message, false));
+				Err(flume::TryRecvError::Disconnected) => {
+					view.kernel.starting = None;
+					landed = true;
+					died = Some((tr!("blocks.notebook.kernel_startup_interrupted").into_owned(), false));
 				},
+				Err(flume::TryRecvError::Empty) => {},
 			}
 		}
 		let events = view
@@ -796,6 +1165,14 @@ fn connect(app: &mut Tern, id: u64) {
 	if on_this_machine(host) {
 		return;
 	}
+	if app
+		.session
+		.pane(id)
+		.and_then(Pane::notebook)
+		.is_some_and(|b| b.jupyter.is_some())
+	{
+		return;
+	}
 	let attach = !app.session.settings.notebook.start_on_open;
 	let Tern { session, stage, .. } = app;
 	let Some(client) = session.screen_client(host).filter(|c| c.runs_notebooks()) else {
@@ -822,10 +1199,23 @@ fn adopt(runner: &mut Runner, running: &Running, host: &str) {
 	};
 	let kernel = HostKernel::new(running, Arc::clone(session), host);
 	runner.python = Some(PathBuf::from(&running.python));
+	runner.jupyter = None;
 	runner.info.clone_from(&running.info);
 	runner.status = Some(kernel.status());
 	runner.kernel = Some(Box::new(kernel));
 	runner.dead = None;
+}
+
+/// Formats a `KernelEvent::Died` into a user-facing reason.
+fn death_message(code: Option<i32>, message: String) -> String {
+	if message.trim().is_empty() {
+		code.map_or_else(
+			|| tr!("blocks.notebook.the_kernel_exited").into_owned(),
+			|c| tr!("blocks.notebook.the_kernel_exited_with_c", c = stencil_i18n::Arg::display(&c)),
+		)
+	} else {
+		message
+	}
 }
 
 /// Applies one kernel event to block `view`'s cells; returns the message
@@ -838,7 +1228,13 @@ fn apply(view: &mut super::NotebookView, event: KernelEvent, record: bool) -> Op
 			tracing::debug!(version = %info.version, pid = info.pid, "kernel ready");
 			runner.info = Some(info);
 		},
-		KernelEvent::Status(status) => runner.status = Some(status),
+		KernelEvent::Status(status) => {
+			if status == Status::Starting && runner.info.is_some() {
+				runner.epoch = runner.epoch.wrapping_add(1);
+				runner.input = None;
+			}
+			runner.status = Some(status);
+		},
 		KernelEvent::Started { request, count } => {
 			runner
 				.started
@@ -940,19 +1336,7 @@ fn apply(view: &mut super::NotebookView, event: KernelEvent, record: bool) -> Op
 		},
 		KernelEvent::Died { code, message } => {
 			tracing::warn!(?code, message = %message, "notebook kernel died");
-			return Some(if message.trim().is_empty() {
-				code.map_or_else(
-					|| tr!("blocks.notebook.the_kernel_exited").into_owned(),
-					|c| {
-						tr!(
-							"blocks.notebook.the_kernel_exited_with_c",
-							c = stencil_i18n::Arg::display(&c)
-						)
-					},
-				)
-			} else {
-				message
-			});
+			return Some(death_message(code, message));
 		},
 	}
 	None
@@ -982,7 +1366,7 @@ fn on_death(app: &mut Tern, id: u64, message: &str, was_running: bool) {
 				}
 			}
 		}
-		let again = was_running && !view.kernel.restarted;
+		let again = was_running && !view.kernel.restarted && view.kernel.jupyter.is_none();
 		if again {
 			view.kernel.restarted = true;
 		} else {
@@ -1123,6 +1507,7 @@ pub fn restart(app: &mut Tern, id: u64, after: After) {
 	if view.phase != Phase::Ready {
 		return;
 	}
+	view.kernel.cancel_candidate();
 	view.kernel.shutdown();
 	view.kernel.dead = None;
 	view.kernel.restarted = false;
@@ -1131,7 +1516,7 @@ pub fn restart(app: &mut Tern, id: u64, after: After) {
 			cell.run = Run::Idle;
 		}
 	}
-	start(app, id);
+	start_with_restart(app, id, true);
 	match after {
 		After::Nothing => {},
 		After::Clear => super::ops::clear_all(app, id),
@@ -1153,8 +1538,10 @@ pub fn shut_down(app: &mut Tern, id: u64) {
 		.stage
 		.registered_mut::<crate::view::notebook::NotebookView>(id)
 	{
+		view.kernel.cancel_candidate();
 		view.kernel.shutdown();
 		view.kernel.dead = None;
+		view.kernel.restarted = false;
 		if let Some(model) = &mut view.model {
 			for cell in &mut model.cells {
 				cell.run = Run::Idle;
@@ -1175,9 +1562,12 @@ pub fn set_python(app: &mut Tern, id: u64, python: Option<PathBuf>) {
 		.stage
 		.registered_mut::<crate::view::notebook::NotebookView>(id)
 	{
+		view.kernel.cancel_candidate();
 		view.kernel.shutdown();
 		view.kernel.dead = None;
+		view.kernel.restarted = false;
 		view.kernel.python = None;
+		view.kernel.jupyter = None;
 		if let Some(model) = &mut view.model {
 			for cell in &mut model.cells {
 				cell.run = Run::Idle;
@@ -1190,22 +1580,144 @@ pub fn set_python(app: &mut Tern, id: u64, python: Option<PathBuf>) {
 	app.render();
 }
 
+/// Persists a remote Jupyter Server token on a single serialized worker so
+/// rapid updates never overwrite newer tokens out of order.
+#[cfg(desktop)]
+fn store_jupyter_secret(notebooks: &mut super::Notebooks, key: String, tok: String) {
+	if let Some(tx) = &notebooks.jupyter_secret_writer
+		&& tx.send((key.clone(), tok.clone())).is_ok()
+	{
+		return;
+	}
+	let secrets = stencil_secrets::secrets();
+	let (tx, rx) = flume::unbounded::<(String, String)>();
+	let _ = tx.send((key, tok));
+	let spawned =
+		stencil_thread::Builder::new("notebook-jupyter-secret", stencil_thread::Qos::Background)
+			.spawn(move || {
+				while let Ok((key, tok)) = rx.recv() {
+					if let Err(err) = secrets.set(&key, tok.as_bytes()) {
+						tracing::warn!(account = %key, error = %err, "could not store jupyter token");
+					}
+				}
+			});
+	match spawned {
+		Ok(_) => notebooks.jupyter_secret_writer = Some(tx),
+		Err(err) => tracing::warn!(error = %err, "could not spawn jupyter token store worker"),
+	}
+}
+
+/// Stages a remote Jupyter Server connection for block `id`, verifying the
+/// handshake before replacing any running kernel, session, cached token, or
+/// keychain entry. Returns the connection attempt sequence id.
+#[cfg(desktop)]
+pub fn set_jupyter(app: &mut Tern, id: u64, target: JupyterTarget, token: Option<String>) -> u64 {
+	let token = token.filter(|s| !s.is_empty());
+	let cached_token = app
+		.notebooks
+		.jupyter_tokens
+		.get(&target.secret_key())
+		.cloned();
+	let ephemeral = app.session.is_ephemeral();
+	let resolved_token = token.clone().or(cached_token);
+	let secrets = (!ephemeral && resolved_token.is_none()).then(stencil_secrets::secrets);
+	let wake = app.notebooks.wake();
+	let Some(view) = app
+		.stage
+		.registered_mut::<crate::view::notebook::NotebookView>(id)
+	else {
+		return 0;
+	};
+	view.kernel.connect_seq = view.kernel.connect_seq.wrapping_add(1);
+	let attempt = view.kernel.connect_seq;
+	view.kernel.connect_error = None;
+	view.kernel.connected_attempt = None;
+	view.kernel.candidate = None;
+
+	let (tx, rx) = flume::bounded(1);
+	let worker_target = target.clone();
+	tracing::info!(
+		id,
+		attempt,
+		url = %target.url(),
+		kernel_name = ?target.kernel_name(),
+		kernel_id = ?target.kernel_id(),
+		"staging remote jupyter connection"
+	);
+	let worker = move || {
+		let tok = resolved_token.or_else(|| {
+			let key = worker_target.secret_key();
+			match secrets.as_ref()?.get(&key) {
+				Ok(Some(bytes)) => String::from_utf8(bytes).ok(),
+				Ok(None) => None,
+				Err(err) => {
+					tracing::warn!(account = %key, error = %err, "could not read jupyter token");
+					None
+				},
+			}
+		});
+		let spec = JupyterSpec { target: worker_target.clone(), token: tok };
+		let started = JupyterKernel::connect(spec, wake.clone())
+			.map(|kernel| (Box::new(kernel) as Box<dyn Engine>, KernelSource::Jupyter(worker_target)))
+			.map_err(|err| err.to_string());
+		let _ = tx.send(started);
+		wake.wake();
+	};
+	match stencil_thread::Builder::new("notebook-jupyter-connect", stencil_thread::Qos::User)
+		.spawn(worker)
+	{
+		Ok(_) => {
+			view.kernel.candidate = Some(CandidateJupyter {
+				attempt,
+				target,
+				token,
+				rx: Some(rx),
+				kernel: None,
+				buffered: Vec::new(),
+			});
+		},
+		Err(e) => {
+			let msg = e.to_string();
+			view.kernel.connect_error = Some((attempt, msg.clone()));
+			stencil_kit::toast_level(
+				&mut app.ui,
+				ToastLevel::Error,
+				&tr!("blocks.notebook.the_kernel_didn_t_start"),
+				&msg,
+			);
+		},
+	}
+	app.render();
+	attempt
+}
+
 /// The interpreter picker: the interpreters `found` on the block's host,
-/// Use automatic, Choose….
+/// Use automatic, Choose…, Connect to Jupyter server….
 fn picker_items(app: &Tern, id: u64, found: Result<Vec<Interpreter>, String>) -> Vec<MenuItem> {
 	let block = app.session.pane(id).and_then(Pane::notebook);
 	let own = block.and_then(|b| b.python.clone());
+	let own_jupyter = block.and_then(|b| b.jupyter.clone());
 	let running = app
 		.stage
 		.registered::<crate::view::notebook::NotebookView>(id)
 		.and_then(|v| v.kernel.python.clone());
-	let mut items: Vec<MenuItem> = match found {
+	let mut items: Vec<MenuItem> = Vec::new();
+	if let Some(target) = &own_jupyter {
+		items.push(
+			MenuItem::new(target.display_label())
+				.sub(target.url().to_owned())
+				.checked(true),
+		);
+		items.push(MenuItem::separator());
+	}
+	let local: Vec<MenuItem> = match found {
 		Ok(found) => found
 			.into_iter()
 			.map(|interp| {
 				let path = interp.path;
-				let on =
-					own.as_ref() == Some(&path) || (own.is_none() && running.as_ref() == Some(&path));
+				let on = own_jupyter.is_none()
+					&& (own.as_ref() == Some(&path)
+						|| (own.is_none() && running.as_ref() == Some(&path)));
 				MenuItem::new(interp.label)
 					.sub(crate::session::display_path(&path))
 					.checked(on)
@@ -1221,13 +1733,15 @@ fn picker_items(app: &Tern, id: u64, found: Result<Vec<Interpreter>, String>) ->
 				.disabled(true),
 		],
 	};
-	if items.is_empty() {
+	if local.is_empty() {
 		items.push(MenuItem::new(tr!("blocks.notebook.no_interpreters_found")).disabled(true));
+	} else {
+		items.extend(local);
 	}
 	items.push(MenuItem::separator());
 	items.push(
 		MenuItem::new(tr!("blocks.notebook.use_automatic"))
-			.checked(own.is_none())
+			.checked(own.is_none() && own_jupyter.is_none())
 			.on_click(move |doc: &mut Document| {
 				crate::view::defer(doc, move |app| set_python(app, id, None));
 			}),
@@ -1235,7 +1749,34 @@ fn picker_items(app: &Tern, id: u64, found: Result<Vec<Interpreter>, String>) ->
 	items.push(MenuItem::new(tr!("blocks.notebook.choose")).on_click(move |doc: &mut Document| {
 		crate::view::defer(doc, move |app| choose(app, id));
 	}));
+	#[cfg(desktop)]
+	items.push(MenuItem::new(tr!("blocks.notebook.connect_jupyter_server")).on_click(
+		move |doc: &mut Document| {
+			crate::view::defer(doc, move |app| open_jupyter_connect(app, id));
+		},
+	));
 	items
+}
+
+/// Opens the remote Jupyter Server URL prompt anchored to block `id`'s kernel
+/// chip.
+#[cfg(desktop)]
+pub fn open_jupyter_connect(app: &mut Tern, id: u64) {
+	let Some(chip) = app
+		.stage
+		.registered::<crate::view::notebook::NotebookView>(id)
+		.map(|v| v.chip(&app.ui))
+	else {
+		return;
+	};
+	let current = app
+		.session
+		.pane(id)
+		.and_then(Pane::notebook)
+		.and_then(|b| b.jupyter.as_ref())
+		.map_or("", JupyterTarget::url)
+		.to_owned();
+	menus::connect_jupyter(app, id, chip, &current);
 }
 
 /// The kernel chip's menu under it, or closing it when it shows.
@@ -1285,12 +1826,31 @@ fn list_interpreters(app: &mut Tern, id: u64, at: Vec2, chip: Option<NodeId>) {
 		let asked = io::ask_host(app, host, io::HostAsk::Interpreters(id), |ticket| {
 			NotebookRequest::Interpreters { ticket, dir }
 		});
-		if !asked
-			&& let Some(view) = app
+		if !asked {
+			#[cfg(desktop)]
+			{
+				let name = app
+					.session
+					.host(host)
+					.map_or("The host", |h| h.name.as_str());
+				let reason = note(app, id).map_or_else(
+					|| {
+						tr!(
+							"blocks.notebook.name_isn_t_connected",
+							name = stencil_i18n::Arg::display(&name)
+						)
+					},
+					|(title, _)| title,
+				);
+				interpreters_found(app, id, Err(reason));
+			}
+			#[cfg(not(desktop))]
+			if let Some(view) = app
 				.stage
 				.registered_mut::<crate::view::notebook::NotebookView>(id)
-		{
-			view.kernel.picking = None;
+			{
+				view.kernel.picking = None;
+			}
 		}
 	}
 }
@@ -1366,4 +1926,315 @@ fn choose(app: &mut Tern, id: u64) {
 			set_python(app, id, Some(file.path));
 		}
 	});
+}
+
+#[cfg(test)]
+mod tests {
+	use std::path::PathBuf;
+
+	use stencil_notebook::Notebook;
+
+	use super::*;
+	use crate::{
+		session::{
+			Session,
+			file::{FileRef, Where},
+		},
+		settings::Settings,
+		view::notebook::{NotebookView, model::Model},
+	};
+
+	struct StubEngine {
+		events: Vec<KernelEvent>,
+		status: Status,
+	}
+
+	impl StubEngine {
+		fn new(status: Status, events: Vec<KernelEvent>) -> Box<dyn Engine> {
+			Box::new(Self { events, status })
+		}
+	}
+
+	impl Engine for StubEngine {
+		fn execute(&mut self, _: &str, _: Execute) -> RequestId {
+			RequestId::default()
+		}
+
+		fn complete(&mut self, _: &str, _: usize) -> RequestId {
+			RequestId::default()
+		}
+
+		fn inspect(&mut self, _: &str, _: usize, _: u8) -> RequestId {
+			RequestId::default()
+		}
+
+		fn variables(&mut self) -> RequestId {
+			RequestId::default()
+		}
+
+		fn reply_input(&mut self, _: &str) {}
+
+		fn interrupt(&mut self) {}
+
+		fn events(&mut self) -> Vec<KernelEvent> {
+			std::mem::take(&mut self.events)
+		}
+
+		fn status(&self) -> Status {
+			self.status
+		}
+
+		fn info(&self) -> Option<&Info> {
+			None
+		}
+
+		fn pid(&self) -> Option<u32> {
+			None
+		}
+
+		fn shutdown(self: Box<Self>) {}
+	}
+
+	fn mount_notebook() -> (Tern, u64) {
+		let mut app = Tern::new(Session::new(Settings::default(), PathBuf::from("/tmp"), true));
+		let id = app
+			.session
+			.new_notebook(FileRef::local("/work/test.ipynb"), Where::Default)
+			.expect("notebook opens");
+		app.render();
+		let view = app
+			.stage
+			.registered_mut::<NotebookView>(id)
+			.expect("notebook view");
+		view.model = Some(Model::new(Notebook::new(), &stencil_thread::Wake::Noop));
+		(app, id)
+	}
+
+	fn target(url: &str) -> JupyterTarget {
+		JupyterTarget::parse(url).expect("valid target").0
+	}
+
+	fn sample_info() -> Info {
+		Info {
+			version:        String::from("3.12.0"),
+			implementation: String::from("CPython"),
+			executable:     PathBuf::from("remote"),
+			env_name:       None,
+			language_info:  serde_json::Map::new(),
+			pid:            0,
+		}
+	}
+
+	#[test]
+	fn sync_target_tears_down_bidirectionally_and_resets_cells_and_stale() {
+		let (mut app, id) = mount_notebook();
+		let target_a = target("https://a.example.com");
+		let target_b = target("https://b.example.com");
+
+		// Some(A) -> Some(B)
+		app.session.set_notebook_jupyter(id, Some(target_b.clone()));
+		let block_b = app
+			.session
+			.pane(id)
+			.and_then(Pane::notebook)
+			.expect("block")
+			.clone();
+		let view = app
+			.stage
+			.registered_mut::<NotebookView>(id)
+			.expect("notebook view");
+		view.kernel.jupyter = Some(target_a);
+		view.kernel.kernel = Some(StubEngine::new(Status::Idle, Vec::new()));
+		view.kernel.stale = 3;
+		view.kernel.dead = Some(String::from("old error"));
+		view.kernel.restarted = true;
+		view.kernel.python = Some(PathBuf::from("/usr/bin/python3"));
+		view.model.as_mut().unwrap().cells[0].run = Run::Queued;
+		let epoch_before = view.kernel.epoch;
+
+		sync_target(view, &block_b);
+		assert!(view.kernel.kernel.is_none());
+		assert_ne!(view.kernel.epoch, epoch_before);
+		assert_eq!(view.kernel.stale, 0);
+		assert!(view.kernel.dead.is_none());
+		assert!(!view.kernel.restarted);
+		assert!(view.kernel.python.is_none());
+		assert_eq!(view.kernel.jupyter, Some(target_b));
+		assert_eq!(view.model.as_ref().unwrap().cells[0].run, Run::Idle);
+
+		// Some(B) -> None
+		app.session.set_notebook_jupyter(id, None);
+		let block_local = app
+			.session
+			.pane(id)
+			.and_then(Pane::notebook)
+			.expect("block")
+			.clone();
+		let view = app
+			.stage
+			.registered_mut::<NotebookView>(id)
+			.expect("notebook view");
+		view.kernel.kernel = Some(StubEngine::new(Status::Busy, Vec::new()));
+		view.kernel.stale = 2;
+		view.model.as_mut().unwrap().cells[0].run = Run::Running(stencil_time::clock::instant());
+		let epoch_mid = view.kernel.epoch;
+
+		sync_target(view, &block_local);
+		assert!(view.kernel.kernel.is_none());
+		assert_ne!(view.kernel.epoch, epoch_mid);
+		assert_eq!(view.kernel.stale, 0);
+		assert!(view.kernel.jupyter.is_none());
+		assert_eq!(view.model.as_ref().unwrap().cells[0].run, Run::Idle);
+	}
+
+	#[test]
+	fn post_ready_starting_status_bumps_epoch_while_aborted_does_not() {
+		let (mut app, id) = mount_notebook();
+		let view = app
+			.stage
+			.registered_mut::<NotebookView>(id)
+			.expect("notebook view");
+		let cell_key = view.model.as_ref().unwrap().cells[0].key;
+		let epoch0 = view.kernel.epoch;
+
+		// Pre-ready Status::Starting must not bump epoch.
+		assert!(apply(view, KernelEvent::Status(Status::Starting), false).is_none());
+		assert_eq!(view.kernel.epoch, epoch0);
+
+		assert!(apply(view, KernelEvent::Ready(sample_info()), false).is_none());
+		assert!(apply(view, KernelEvent::Status(Status::Idle), false).is_none());
+		assert_eq!(view.kernel.epoch, epoch0);
+
+		// Normal Done::Aborted (e.g. stop_on_error) must not bump epoch.
+		let req = RequestId::default();
+		view.kernel.requests.insert(req, cell_key);
+		assert!(
+			apply(view, KernelEvent::Done { request: req, status: Done::Aborted, count: None }, false)
+				.is_none()
+		);
+		assert_eq!(view.kernel.epoch, epoch0);
+
+		// Post-ready Status::Starting (transport reconnect) bumps epoch and
+		// clears input.
+		view.kernel.input = Some(Input {
+			request:  RequestId::default(),
+			cell:     cell_key,
+			prompt:   String::from("> "),
+			password: false,
+		});
+		assert!(apply(view, KernelEvent::Status(Status::Starting), false).is_none());
+		assert_eq!(view.kernel.epoch, epoch0.wrapping_add(1));
+		assert!(view.kernel.input.is_none());
+	}
+
+	#[test]
+	#[cfg(desktop)]
+	fn candidate_failure_preserves_live_runner_and_session() {
+		let (mut app, id) = mount_notebook();
+		let target_a = target("https://a.example.com");
+		let target_b = target("https://b.example.com");
+		app.session.set_notebook_jupyter(id, Some(target_a.clone()));
+
+		let view = app
+			.stage
+			.registered_mut::<NotebookView>(id)
+			.expect("notebook view");
+		view.kernel.jupyter = Some(target_a.clone());
+		view.kernel.kernel = Some(StubEngine::new(Status::Idle, Vec::new()));
+		view.kernel.info = Some(sample_info());
+		let epoch_before = view.kernel.epoch;
+
+		// Case 1: connect worker returns Err.
+		let (tx, rx) = flume::bounded(1);
+		tx.send(Err(String::from("403 forbidden"))).unwrap();
+		view.kernel.connect_seq = 1;
+		view.kernel.candidate = Some(CandidateJupyter {
+			attempt:  1,
+			target:   target_b.clone(),
+			token:    Some(String::from("bad-tok")),
+			rx:       Some(rx),
+			kernel:   None,
+			buffered: Vec::new(),
+		});
+
+		assert!(poll(&mut app, id));
+		let view = app.stage.registered::<NotebookView>(id).expect("view");
+		assert_eq!(view.kernel.jupyter, Some(target_a.clone()));
+		assert!(view.kernel.dead.is_none());
+		assert_eq!(view.kernel.epoch, epoch_before);
+		assert!(view.kernel.kernel.is_some());
+		assert_eq!(view.kernel.connect_error, Some((1, String::from("403 forbidden"))));
+		assert_eq!(
+			app.session
+				.pane(id)
+				.and_then(Pane::notebook)
+				.and_then(|b| b.jupyter.as_ref()),
+			Some(&target_a)
+		);
+		assert!(
+			!app
+				.notebooks
+				.jupyter_tokens
+				.contains_key(&target_b.secret_key())
+		);
+
+		// Case 2: kernel emitted Died before Ready.
+		let view = app.stage.registered_mut::<NotebookView>(id).expect("view");
+		view.kernel.connect_seq = 2;
+		view.kernel.connect_error = None;
+		view.kernel.candidate = Some(CandidateJupyter {
+			attempt:  2,
+			target:   target_b.clone(),
+			token:    Some(String::from("bad-tok")),
+			rx:       None,
+			kernel:   Some(StubEngine::new(Status::Starting, vec![KernelEvent::Died {
+				code:    None,
+				message: String::from("ws closed"),
+			}])),
+			buffered: Vec::new(),
+		});
+		assert!(poll(&mut app, id));
+		let view = app.stage.registered::<NotebookView>(id).expect("view");
+		assert_eq!(view.kernel.jupyter, Some(target_a));
+		assert!(view.kernel.dead.is_none());
+		assert_eq!(view.kernel.epoch, epoch_before);
+		assert!(view.kernel.kernel.is_some());
+		assert_eq!(view.kernel.connect_error, Some((2, String::from("ws closed"))));
+
+		// Case 3: candidate emits Ready + Idle -> commits target_b and token.
+		let view = app.stage.registered_mut::<NotebookView>(id).expect("view");
+		view.kernel.connect_seq = 3;
+		view.kernel.connect_error = None;
+		view.kernel.candidate = Some(CandidateJupyter {
+			attempt:  3,
+			target:   target_b.clone(),
+			token:    Some(String::from("good-tok")),
+			rx:       None,
+			kernel:   Some(StubEngine::new(Status::Starting, vec![
+				KernelEvent::Ready(sample_info()),
+				KernelEvent::Status(Status::Idle),
+			])),
+			buffered: Vec::new(),
+		});
+		assert!(poll(&mut app, id));
+		let view = app.stage.registered::<NotebookView>(id).expect("view");
+		assert_eq!(view.kernel.jupyter, Some(target_b.clone()));
+		assert_eq!(view.kernel.connected_attempt, Some(3));
+		assert_eq!(view.kernel.chip_state(), Chip::Idle);
+		assert_ne!(view.kernel.epoch, epoch_before);
+		assert_eq!(
+			app.session
+				.pane(id)
+				.and_then(Pane::notebook)
+				.and_then(|b| b.jupyter.as_ref()),
+			Some(&target_b)
+		);
+		assert_eq!(
+			app.notebooks
+				.jupyter_tokens
+				.get(&target_b.secret_key())
+				.map(String::as_str),
+			Some("good-tok")
+		);
+	}
 }

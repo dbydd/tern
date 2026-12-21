@@ -350,9 +350,42 @@ fn notebook_of(app: &Tern, id: u64) -> Option<Notebook> {
 			String::from("language_info"),
 			serde_json::Value::Object(info.language_info.clone()),
 		);
-		nb.metadata.entry("kernelspec").or_insert_with(
-			|| serde_json::json!({ "display_name": "Python 3", "language": "python", "name": "python3" }),
-		);
+		let lang = info
+			.language_info
+			.get("name")
+			.and_then(|v| v.as_str())
+			.filter(|s| !s.is_empty());
+		let kernel_name = view
+			.kernel
+			.jupyter
+			.as_ref()
+			.and_then(|j| j.kernel_name())
+			.or_else(|| {
+				app.session
+					.pane(id)
+					.and_then(Pane::notebook)
+					.and_then(|b| b.jupyter.as_ref())
+					.and_then(|j| j.kernel_name())
+			});
+		if lang.is_none_or(|l| l.eq_ignore_ascii_case("python")) {
+			nb.metadata.entry("kernelspec").or_insert_with(|| {
+				serde_json::json!({
+					"display_name": "Python 3",
+					"language": "python",
+					"name": kernel_name.unwrap_or("python3"),
+				})
+			});
+		} else if let Some(lang) = lang
+			&& let Some(name) = kernel_name
+		{
+			nb.metadata.entry("kernelspec").or_insert_with(|| {
+				serde_json::json!({
+					"display_name": name,
+					"language": lang,
+					"name": name,
+				})
+			});
+		}
 	}
 	Some(nb)
 }
