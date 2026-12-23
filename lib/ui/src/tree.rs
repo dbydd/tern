@@ -1093,6 +1093,7 @@ pub enum FragmentUse {
 	Mask,
 	Filter,
 	Backdrop,
+	Background,
 }
 
 /// References reached by one evaluation, including missing targets. Query
@@ -1494,6 +1495,11 @@ impl Document {
 				ids.replace(node, scope, SmallVec::new());
 				urls.replace(node, scope, SmallVec::new());
 			}
+		}
+		if old.get(P::BackgroundImage) != new.get(P::BackgroundImage)
+			|| old.get(P::BackgroundClip) != new.get(P::BackgroundClip)
+		{
+			urls.replace(node, FragmentUse::Background, SmallVec::new());
 		}
 		// A root SVG's local clip and mask are part of its content
 		// recording, not its native box's compositor.
@@ -2695,6 +2701,15 @@ impl Document {
 		style::child_marked(&mut self.nodes, id);
 		let parent = self.nodes[id].parent;
 		self.mark_descendant(parent);
+	}
+
+	/// Has the style walk come by `id`, which the walk itself found to
+	/// re-match ([`style::reach_subjects`]).
+	pub(crate) fn mark_below(&mut self, id: NodeId) {
+		if let Some(parent) = self.nodes[id].parent {
+			style::child_dirty(&mut self.nodes, parent, id);
+			self.mark_descendant(Some(parent));
+		}
 	}
 
 	/// [`Self::mark_style`] for `child` just inserted at `index` of

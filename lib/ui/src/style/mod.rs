@@ -46,6 +46,7 @@
 
 mod cascade;
 mod conditions;
+mod elements;
 mod groups;
 mod inline;
 mod matching;
@@ -74,9 +75,10 @@ pub use self::trace::{
 };
 use self::{
 	cascade::{CascadeInput, LengthReads, Lengths, WORDS, cascade},
+	elements::ElementIndex,
 	groups::Values,
 	matching::{
-		ActiveSubject, AncestorDeps, Bloom, Feature, HasChange, HasReach, Placement, STATES,
+		ActiveSubject, AncestorDeps, Bloom, Feature, Finder, HasChange, HasReach, Placement, STATES,
 		element_bounds, matches_any, push_subject, reach_below, subject_classes,
 	},
 	sheet::{Matched, Rule, RuleIndex, SheetRecord},
@@ -85,6 +87,7 @@ pub(crate) use self::{
 	cascade::{departs_undeclared, undeclared_style, zoom_lengths},
 	groups::group_mask,
 	inline::typed_declaration,
+	sheet::{SheetKeyframes, confinement_allows},
 };
 pub use self::{
 	inline::{Bound, InlineStyle, PatchStyle, Style, VarValue},
@@ -217,6 +220,9 @@ struct NodeCache {
 	/// Moved out of a deferred subtree: its old parent may have unpublished
 	/// inheritance and selector changes.
 	deferred_move:    bool,
+	/// A feature an ancestor compound tests changed above, and one of its
+	/// subjects selects the element ([`reach_subjects`]): it re-matches.
+	reached:          bool,
 	/// An ancestor's [`Document::retime_subtree`] delay changed: the
 	/// element's CSS animations are retimed ([`retime_below`]).
 	retime:           bool,
@@ -342,6 +348,13 @@ struct HasSeen {
 	pending:    Option<u32>,
 }
 
+/// The hash of an attribute's text a [`MatchSig`] holds.
+fn value_hash(text: &str) -> u64 {
+	let mut hasher = stencil_hash::hasher();
+	text.hash(&mut hasher);
+	hasher.finish()
+}
+
 /// The selector-relevant features of an element at its last match.
 #[derive(Clone, Debug, Default)]
 struct MatchSig {
@@ -357,16 +370,10 @@ struct MatchSig {
 
 impl MatchSig {
 	/// Captures the present attributes and their value hashes.
-	fn attributes(node: &Node) -> SmallVec<[(Atom, u64); 2]> {
-		node
-			.attrs
+	fn attributes(attrs: &[(Atom, AttrValue)]) -> SmallVec<[(Atom, u64); 2]> {
+		attrs
 			.iter()
-			.filter_map(|(name, value)| {
-				let text = value.text()?;
-				let mut hasher = stencil_hash::hasher();
-				text.hash(&mut hasher);
-				Some((*name, hasher.finish()))
-			})
+			.filter_map(|(name, value)| Some((*name, value_hash(&value.text()?))))
 			.collect()
 	}
 
@@ -563,6 +570,15 @@ impl ComputedStyle {
 			}
 		});
 		out
+	}
+
+	/// [`Self::adopting`] in place.
+	fn adopt(&mut self, parent: &Self, changed: &Longhands) {
+		for_each_longhand(changed, |p| {
+			if p.inherited() && self.get(p) != parent.get(p) {
+				self.set(p, parent.get(p).clone());
+			}
+		});
 	}
 
 	/// Whether a value group in `groups` ([`group_mask`]) is not shared with
@@ -786,7 +802,7 @@ pub struct Styles {
 	/// Rules by subject feature.
 	index: RuleIndex,
 	/// `@keyframes` by name (later definitions win).
-	keyframes: HashMap<String, Rc<css::Keyframes>>,
+	keyframes: HashMap<String, Rc<SheetKeyframes>>,
 	/// Longhands declared by any keyframe, conservatively retained after
 	/// removal.
 	keyframe_properties: Longhands,
@@ -800,6 +816,8 @@ pub struct Styles {
 	sheet_reader: Option<sheet::SheetReader>,
 	/// What selectors test, for invalidation.
 	deps: AncestorDeps,
+	/// The elements by what `deps` finds its subjects with.
+	elements: ElementIndex,
 	/// Longhands some rule sets to `inherit` explicitly (a compiled sheet's
 	/// rule counts once it first matches, [`sheet::note`]).
 	explicit_inherit: Cell<Longhands>,
@@ -883,6 +901,7 @@ impl Default for Styles {
 			component_sheets: HashSet::default(),
 			sheet_reader: None,
 			deps: AncestorDeps::default(),
+			elements: ElementIndex::default(),
 			explicit_inherit: Cell::new([0; WORDS]),
 			uses_position: false,
 			uses_siblings: false,
@@ -919,6 +938,12 @@ impl Default for Styles {
 impl Styles {
 	/// The `@keyframes` block named `name` (the last registered one wins).
 	pub fn keyframes(&self, name: &str) -> Option<&css::Keyframes> {
+		self.sheet_keyframes(name).map(|keyframes| &keyframes.block)
+	}
+
+	/// [`Styles::keyframes`] as registered: with whether its sheet is a
+	/// confined one.
+	pub(crate) fn sheet_keyframes(&self, name: &str) -> Option<&SheetKeyframes> {
 		self.keyframes.get(name).map(Rc::as_ref)
 	}
 
@@ -1034,7 +1059,7 @@ impl Styles {
 			.flat_map(|s| s.rules.iter().cloned())
 			.collect();
 		for old in removed.iter().flat_map(|s| &s.keyframes) {
-			if let Some(active) = self.keyframes.get_mut(old.name.as_str())
+			if let Some(active) = self.keyframes.get_mut(old.block.name.as_str())
 				&& Rc::ptr_eq(active, old)
 			{
 				if let Some(previous) = self
@@ -1042,11 +1067,11 @@ impl Styles {
 					.iter()
 					.rev()
 					.flat_map(|sheet| sheet.keyframes.iter().rev())
-					.find(|keyframes| keyframes.name == old.name)
+					.find(|keyframes| keyframes.block.name == old.block.name)
 				{
 					*active = Rc::clone(previous);
 				} else {
-					self.keyframes.remove(old.name.as_str());
+					self.keyframes.remove(old.block.name.as_str());
 				}
 			}
 		}
@@ -1152,17 +1177,18 @@ fn for_each_longhand(set: &Longhands, mut f: impl FnMut(Property)) {
 /// and that no other value's computation reads: a parent's change of these
 /// reaches children declaring none of them as a copy ([`spares`]). They are
 /// the ones toggled at runtime on whole subtrees (a disabled panel, a
-/// passive card, a grab cursor) and the ones a theme flip changes on the
-/// root: `color` (`currentcolor` stays a keyword in every other computed
-/// value; only `color: currentcolor` reads the parent's, and that declares
-/// `color`) and `color-scheme` (read by `light-dark()`, so adoptable only
-/// where nothing picked one: [`ComputedStyle::reads_scheme`]).
-const ADOPTABLE: [Property; 5] = [
+/// passive card, a grab cursor, text on glass) and the ones a theme flip
+/// changes on the root: `color` (`currentcolor` stays a keyword in every other
+/// computed value; only `color: currentcolor` reads the parent's, and that
+/// declares `color`) and `color-scheme` (read by `light-dark()`, so adoptable
+/// only where nothing picked one: [`ComputedStyle::reads_scheme`]).
+const ADOPTABLE: [Property; 6] = [
 	Property::Cursor,
 	Property::PointerEvents,
 	Property::Visibility,
 	Property::Color,
 	Property::ColorScheme,
+	Property::StencilVibrancy,
 ];
 
 /// What a restyle of one node changed.
@@ -1248,6 +1274,8 @@ struct Walk {
 	shared_registrations: usize,
 	/// Reused buffer of [`sheet::match_rules`].
 	matched:              Vec<Matched>,
+	/// Reused buffers of [`reach_subjects`].
+	finder:               Finder,
 }
 
 /// Ways per bucket in [`Walk::shared`].
@@ -1551,7 +1579,11 @@ fn begin_walk(doc: &mut Document, full: bool) -> Walk {
 		walk.forget_viewport_shared();
 		walk.shared_viewport = doc.viewport;
 	}
-	walk.bloom.ensure(doc.styles.deps.bloom_values);
+	let styles = &mut doc.styles;
+	styles
+		.elements
+		.sync(&mut doc.nodes, styles.deps.tested_attrs());
+	walk.bloom.ensure(styles.deps.bloom_values);
 	walk.subjects.clear();
 	walk.subject_classes = 0;
 	walk
@@ -2243,6 +2275,7 @@ fn clear_style_flags(doc: &mut Document, node: NodeId) {
 	// Text nodes hold no cache, so these are false already.
 	if let Some(cache) = n.style.cache.held_mut() {
 		cache.deferred_move = false;
+		cache.reached = false;
 		cache.resume_animation = false;
 	}
 }
@@ -2925,6 +2958,7 @@ fn untouched(doc: &Document, node: NodeId, pass: &Pass, walk: &Walk) -> bool {
 		&& n.style.styled
 		&& !cache.deferred
 		&& !cache.deferred_move
+		&& !cache.reached
 		&& !cache.resume_animation
 		&& !n
 			.dirty
@@ -3002,9 +3036,9 @@ fn enter(doc: &mut Document, node: NodeId, mut pass: Pass, walk: &mut Walk) -> O
 	// Below an element whose features an ancestor compound tests, what
 	// matches one of those selectors' subjects re-matches.
 	let subject = !pass.rematch
-		&& !walk.subjects.is_empty()
 		&& n.pseudo.is_none()
-		&& matches_any(doc, node, &walk.subjects);
+		&& (n.style.cache.reached
+			|| (!walk.subjects.is_empty() && matches_any(doc, node, &walk.subjects)));
 	// Only the parent's computed values changed: no selector match to redo.
 	let clean = styled
 		&& n.pseudo.is_none()
@@ -3033,7 +3067,7 @@ fn enter(doc: &mut Document, node: NodeId, mut pass: Pass, walk: &mut Walk) -> O
 	};
 	let keep = spared.is_some();
 	// The changed inherited longhands it takes over as they are.
-	let adopt = spared.filter(|adopted| *adopted != [0; WORDS]);
+	let mut adopt = spared.filter(|adopted| *adopted != [0; WORDS]);
 	let recascade = pass.recascade && !keep;
 	// A kept style still takes the parent's changed custom properties.
 	let revar = keep && !pass.vars.is_empty();
@@ -3091,7 +3125,7 @@ fn enter(doc: &mut Document, node: NodeId, mut pass: Pass, walk: &mut Walk) -> O
 		let mut matched = std::mem::take(&mut walk.matched);
 		sheet::match_rules(doc, node, &walk.bloom, &mut matched);
 		let n = &doc.nodes[node];
-		let attrs = MatchSig::attributes(n);
+		let attrs = MatchSig::attributes(&n.attrs);
 		let cache = &n.style.cache;
 		let sig = &cache.sig;
 		moved = sig.parent != n.parent;
@@ -3139,6 +3173,11 @@ fn enter(doc: &mut Document, node: NodeId, mut pass: Pass, walk: &mut Walk) -> O
 		// with the element's attributes (`Dirty::STYLE`). An element
 		// catching up after hiding with either still runs it, to start its
 		// CSS animations from the result.
+		if classes_changed || attrs_changed {
+			doc.styles
+				.elements
+				.file(&doc.nodes, node, sig, &n.classes, &attrs);
+		}
 		let declares = has_inline || cache.had_inline || hinted;
 		if rules_changed
 			|| has_inline != cache.had_inline
@@ -3183,9 +3222,12 @@ fn enter(doc: &mut Document, node: NodeId, mut pass: Pass, walk: &mut Walk) -> O
 		match self::revar(doc, node, pass.vars) {
 			Revar::Same => {},
 			Revar::Cascade => need_cascade = true,
-			Revar::Swapped(new, changed) => {
+			Revar::Swapped(mut new, changed) => {
 				base_changed = true;
 				vars = changed;
+				if let (Some(adopted), Some(parent)) = (adopt.take(), parent) {
+					new.adopt(&doc.nodes[parent].style.computed, &adopted);
+				}
 				let new = Rc::new(*new);
 				let old = Rc::clone(&doc.nodes[node].style.base);
 				anim::style_changed(doc, node, Some(&old), &new);
@@ -3200,8 +3242,8 @@ fn enter(doc: &mut Document, node: NodeId, mut pass: Pass, walk: &mut Walk) -> O
 			}
 		}
 	}
-	// After `revar` (which took the new custom properties), unless a
-	// declaration reads a changed one.
+	// With new custom properties `revar` took them along; a cascade computes
+	// them.
 	if !need_cascade && let (Some(adopted), Some(parent)) = (adopt, parent) {
 		let old = Rc::clone(&doc.nodes[node].style.base);
 		if let Some(new) = old.adopting(&doc.nodes[parent].style.computed, &adopted) {
@@ -3545,7 +3587,37 @@ fn enter(doc: &mut Document, node: NodeId, mut pass: Pass, walk: &mut Walk) -> O
 		fresh: pass.fresh || replay,
 		force: pass.force,
 	};
+	if !plan.rematch {
+		reach_subjects(doc, node, subjects, walk);
+	}
 	Frame::element(doc, node, plan, subjects, walk)
+}
+
+/// Marks the elements below `node` that the subjects active from `subjects`
+/// on select, for the walk to re-match them alone ([`NodeCache::reached`]).
+/// The subjects it cannot look up stay active: the walk tests them on what is
+/// below. Under an element hiding its contents the marks wait for the reveal.
+fn reach_subjects(doc: &mut Document, node: NodeId, subjects: usize, walk: &mut Walk) {
+	if walk.subjects.len() == subjects || doc.nodes[node].children.is_empty() {
+		return;
+	}
+	let mut finder = std::mem::take(&mut walk.finder);
+	finder.begin();
+	let mut kept = subjects;
+	for at in subjects..walk.subjects.len() {
+		if !walk.subjects[at].find(doc, node, &mut finder) {
+			walk.subjects.swap(kept, at);
+			kept += 1;
+			continue;
+		}
+		for &e in &finder.found {
+			if !std::mem::replace(&mut doc.nodes[e].style.cache.reached, true) {
+				doc.mark_below(e);
+			}
+		}
+	}
+	walk.subjects.truncate(kept);
+	walk.finder = finder;
 }
 
 /// How the walk enters an element's children.
@@ -4506,10 +4578,15 @@ fn spares(doc: &Document, node: NodeId, changed: &Longhands) -> Option<Longhands
 		.matched
 		.iter()
 		.filter(|m| m.pseudo.is_none())
-		.flat_map(|m| m.rule.declarations().iter())
-		.chain(inline.map_or_default(InlineStyle::rest))
-		.chain(&hints);
-	for d in declarations {
+		.flat_map(|m| m.rule.declarations().iter().map(|d| (d, m.rule.confined)))
+		.chain(
+			inline
+				.map_or_default(InlineStyle::rest)
+				.iter()
+				.map(|d| (d, false)),
+		)
+		.chain(hints.iter().map(|d| (d, false)));
+	for (d, confined) in declarations {
 		let p = d.property;
 		if logical_reads_change(p) || p.longhands().iter().copied().any(logical_reads_change) {
 			return None;
@@ -4526,7 +4603,13 @@ fn spares(doc: &Document, node: NodeId, changed: &Longhands) -> Option<Longhands
 				if !longhands.iter().any(|&l| has_longhand(changed, l)) {
 					continue;
 				}
-				let resolved = resolve::resolve(p, raw, vars, n.style.base.scheme());
+				// As the cascade resolves it ([`Rule::confined`]).
+				let scheme = n.style.base.scheme();
+				let resolved = resolve::resolve(p, raw, vars, scheme).filter(|list| {
+					confinement_allows(confined, list, vars, |trusted| {
+						resolve::resolve(p, raw, trusted, scheme)
+					})
+				});
 				for &l in longhands.iter().filter(|&&l| has_longhand(changed, l)) {
 					let value = resolved
 						.iter()

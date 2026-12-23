@@ -10,9 +10,11 @@ use crate::{
 		identity::Identity,
 		wire,
 	},
-	session::{HibernatedMeta, Session},
+	session::{HibernatedMeta, Session, tests::Played},
 	settings::Settings,
 };
+
+mod folds;
 
 /// A frame at `t` ms, as a window draws it; whether it asks for another.
 fn frame_at(app: &mut Tern, t: f64) -> bool {
@@ -132,9 +134,22 @@ fn chat_surface(turns: usize) -> Vec<u8> {
 	format!("\x1b_tsp;o;{open}\x1b\\\x1b_tsp;f;{frame}\x1b\\").into_bytes()
 }
 
+/// A screen its program drew [`chat_surface`] of `turns` turns on.
+fn chat_screen(turns: usize) -> stencil_term::Screen {
+	let lenses = std::sync::Arc::new(tern_lens::Registry::default());
+	let config = crate::profile::config(stencil_term::Theme::default(), 1000, lenses);
+	let mut screen = stencil_term::Screen::with_config(80, 24, config);
+	screen.set_surface_env(stencil_term::SurfaceEnv {
+		enabled: true,
+		..stencil_term::SurfaceEnv::default()
+	});
+	screen.feed(&chat_surface(turns));
+	screen
+}
+
 #[test]
 fn run_card_reveals_the_start_of_a_chat_and_an_earlier_command() {
-	use crate::{session::tests::Played, widgets::Placed};
+	use crate::widgets::Placed;
 
 	let settings = Settings { widgets: vec![Placed::new("run")], ..Settings::default() };
 	let mut app = Tern::new(Session::new(settings, std::env::temp_dir(), true));
@@ -423,13 +438,11 @@ fn panes_shed_on_a_memory_warning_mount_again_as_they_show() {
 	let away = app.session.focus_id().expect("the second tab's pane");
 	app.session.select_tab(0);
 	let shown = app.session.focus_id().expect("the first tab's pane");
+	// No shell runs in them: its first prompt would end the chat.
+	let inbox = stencil_term::Inbox::new();
 	for pane in [shown, away] {
-		app.session
-			.pane_mut(pane)
-			.and_then(|p| p.term.as_mut())
-			.expect("a terminal")
-			.screen_mut()
-			.feed(&chat_surface(3));
+		app.session.pane_mut(pane).expect("the pane").term =
+			Some(stencil_term::Terminal::remote(chat_screen(3), Played, &inbox));
 	}
 	// Each tab shown once, the second one left last.
 	app.session.select_tab(1);
@@ -468,14 +481,7 @@ fn wakes(app: &mut Tern, client: &Client, id: u64) {
 /// Waking pane `id` of `app` is back: its daemon sends its program's live
 /// screen, the chat it showed asleep.
 fn woke(app: &mut Tern, client: &Client, id: u64) {
-	let lenses = std::sync::Arc::new(tern_lens::Registry::default());
-	let config = crate::profile::config(stencil_term::Theme::default(), 1000, lenses);
-	let mut live = stencil_term::Screen::with_config(80, 24, config);
-	live.set_surface_env(stencil_term::SurfaceEnv {
-		enabled: true,
-		..stencil_term::SurfaceEnv::default()
-	});
-	live.feed(&chat_surface(10));
+	let live = chat_screen(10);
 	client.replay(wire::Reply::Snapshot {
 		pane:       crate::session::hosts::native(id),
 		cols:       80,
@@ -987,6 +993,93 @@ fn capture_terminal(
 	term.respond(|_| {});
 	rx.drain().for_each(drop);
 	(term, rx)
+}
+
+/// Send pressed while the link to a remote chat is lost reaches the agent
+/// once, when the link is back; a confirmation pressed meanwhile never does.
+#[test]
+fn send_pressed_while_the_link_is_lost_goes_once_when_it_is_back() {
+	use std::sync::{
+		Arc,
+		atomic::{AtomicBool, Ordering},
+	};
+
+	/// A link that is lost while its flag is set.
+	struct Lossy(flume::Sender<Vec<u8>>, Arc<AtomicBool>);
+	impl stencil_term::Link for Lossy {
+		fn write(&mut self, bytes: &[u8]) {
+			self.0.send(bytes.to_vec()).unwrap();
+		}
+
+		fn holds_input(&self) -> bool {
+			self.1.load(Ordering::Relaxed)
+		}
+
+		fn resize(&mut self, _: u16, _: u16, _: u16, _: u16) {}
+
+		fn paste(&mut self, _: &str, _: Vec<(String, Vec<u8>)>) {}
+
+		fn exit_status(&mut self) -> Option<i32> {
+			None
+		}
+
+		fn clear(&mut self) {}
+	}
+
+	let mut app = Tern::new(Session::new(Settings::default(), std::env::temp_dir(), true));
+	app.ui.set_viewport(1280.0, 800.0, 1.0);
+	let pane = app.session.focus_id().unwrap();
+	let mut screen = chat_screen(1);
+	let frame = serde_json::json!({"sf": "s1", "s": 2, "ops": [
+		["set", "ed", {"text": "hello"}],
+		["add", "send", "composer", null, {"id": "send", "k": "kbd", "p": {
+			"role": "omp.composer.send", "keys": ["enter"], "actions": {"click": "send"},
+		}}],
+		["add", "allow", "dock", null, {"id": "allow", "k": "button", "p": {
+			"role": "test.allow", "text": "Allow", "actions": {"click": "allow"},
+		}}],
+	]});
+	screen.feed(format!("\x1b_tsp;f;{frame}\x1b\\").as_bytes());
+	let (tx, rx) = flume::unbounded();
+	let lost = Arc::new(AtomicBool::new(false));
+	app.session.pane_mut(pane).unwrap().term = Some(stencil_term::Terminal::remote(
+		screen,
+		Lossy(tx, Arc::clone(&lost)),
+		&stencil_term::Inbox::new(),
+	));
+	app.render();
+	frame_at(&mut app, 0.0);
+	deliver(&mut app);
+	let actions = || {
+		let bytes: Vec<u8> = rx.drain().flatten().collect();
+		captured_events(&bytes)
+			.into_iter()
+			.filter(|event| event["ev"] == "action")
+			.map(|event| event["id"].as_str().unwrap().to_owned())
+			.collect::<Vec<_>>()
+	};
+	assert!(actions().is_empty());
+
+	lost.store(true, Ordering::Relaxed);
+	let mut t = 100.0;
+	for role in ["omp.composer.send", "test.allow", "omp.composer.send"] {
+		let node = app.ui.query_all(&format!("[data-role='{role}']")).unwrap()[0];
+		assert!(app.ui.click(node));
+		app.stage.reclaim_terms(&mut app.session);
+		deliver(&mut app);
+		app.render();
+		frame_at(&mut app, t);
+		t += 100.0;
+	}
+	assert!(actions().is_empty(), "nothing goes while the link is lost");
+
+	lost.store(false, Ordering::Relaxed);
+	for _ in 0..2 {
+		app.render();
+		frame_at(&mut app, t);
+		t += 100.0;
+	}
+	assert_eq!(actions(), ["send"]);
 }
 
 fn captured_events(bytes: &[u8]) -> Vec<serde_json::Value> {
@@ -1726,6 +1819,61 @@ fn shrinking_grid_resizes_once_when_the_split_lands() {
 	assert_eq!(widths, [initial, cols(&app)]);
 }
 
+/// Moving the keys from one chat to another opens the new one's composer at
+/// once and folds the old one's in the next frame: no frame restyles both. Back
+/// before that frame, the first never folds.
+#[test]
+fn a_focus_move_folds_the_old_composer_a_frame_after_the_new_one_opens() {
+	let settings = Settings { shell: String::from("/bin/sh"), ..Settings::default() };
+	let mut app = Tern::new(Session::new(settings, std::env::temp_dir(), true));
+	app.ui.set_viewport(1400.0, 800.0, 1.0);
+	let old = app.session.focus_id().unwrap();
+	app.session.split(crate::layout::Axis::Row);
+	let new = app.session.focus_id().unwrap();
+	for id in [old, new] {
+		app.session.pane_mut(id).unwrap().term = Some(super::super::surface::omp_chat(
+			serde_json::json!({}),
+			crate::session::tests::Played,
+		));
+	}
+	let dock = |app: &Tern, id: u64, class: &str| {
+		let root = app.stage.pane(id).expect("mounted").root;
+		let docks = app.ui.query_all(".sf-dock").expect("a valid selector");
+		docks
+			.into_iter()
+			.filter(|&d| app.ui.ancestors(d).any(|a| a == root))
+			.any(|d| app.ui.has_class(d, class))
+	};
+	let folded = |app: &Tern| [old, new].map(|id| dock(app, id, "sf-folded"));
+	app.session.focus(old);
+	app.render();
+	let mut t = 0.0;
+	for _ in 0..60 {
+		frame_at(&mut app, t);
+		t += 16.7;
+	}
+	assert_eq!(folded(&app), [false, true], "only the chat without the keys is folded");
+
+	app.session.focus(new);
+	app.render();
+	frame_at(&mut app, t);
+	assert_eq!(folded(&app), [false, false], "the new one opens first");
+	assert!(dock(&app, old, "sf-unfocused"), "the old one has lost the keys all the same");
+	frame_at(&mut app, t + 8.3);
+	assert_eq!(folded(&app), [true, false], "the old one folds in the next frame");
+
+	t += 1000.0;
+	frame_at(&mut app, t);
+	app.session.focus(old);
+	app.render();
+	app.session.focus(new);
+	app.render();
+	for n in 0..4 {
+		frame_at(&mut app, t + f64::from(n) * 8.3);
+		assert_eq!(folded(&app), [true, false], "a move and back changes neither");
+	}
+}
+
 /// Of two stacked panes only the lower one reaches the stage's foot
 /// (`.foot`): the dock layout runs that pane's wash on down under the dock,
 /// which a pane ending at a divider would paint over the pane below it.
@@ -1965,4 +2113,17 @@ fn desktop_termlinks_sync_does_not_touch_dom_without_phone_marks() {
 	let gen_before = app.ui.generation();
 	super::super::termlinks::sync(&mut app);
 	assert_eq!(app.ui.generation(), gen_before);
+}
+
+#[test]
+fn grid_style_wires_windows_right_click_setting() {
+	let paste = Settings::default();
+	assert_eq!(
+		GridStyle::of(&paste, false).options.right_click,
+		stencil_termview::RightClick::Paste
+	);
+
+	let menu =
+		Settings { right_click: crate::settings::RightClick::ContextMenu, ..Settings::default() };
+	assert_eq!(GridStyle::of(&menu, false).options.right_click, stencil_termview::RightClick::Menu);
 }
