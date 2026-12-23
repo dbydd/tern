@@ -19,13 +19,19 @@
 #[cfg(desktop)]
 mod jupyter;
 #[cfg(desktop)]
+mod jupyter_wire;
+#[cfg(desktop)]
 mod package;
 #[cfg(desktop)]
 mod process;
 #[cfg(desktop)]
 mod wire;
 
-use std::{collections::HashMap, path::PathBuf};
+use std::{
+	borrow::Cow,
+	collections::HashMap,
+	path::{Path, PathBuf},
+};
 
 #[cfg(desktop)]
 pub use jupyter::{JupyterKernel, JupyterSpec, restart_remote};
@@ -349,27 +355,79 @@ pub enum Status {
 	Dead,
 }
 
+/// Where a kernel runs: a local/host Python process or a remote Jupyter Server.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum KernelOrigin {
+	/// A local or host-daemon Python process.
+	Process {
+		/// `sys.executable`.
+		executable: PathBuf,
+		/// The kernel's process id.
+		pid:        u32,
+	},
+	/// A remote Jupyter Server kernel.
+	Server {
+		/// Sanitized base URL of the Jupyter Server.
+		url: String,
+	},
+}
+
 /// What the kernel reported when it became ready.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Info {
-	/// Python's version (`3.14.7`).
+	/// Python's version (`3.14.7`) or the remote kernel's language version.
 	pub version:        String,
-	/// `CPython`, `PyPy`, …
+	/// `CPython`, `PyPy`, `ipython`, …
 	pub implementation: String,
-	/// `sys.executable`.
-	pub executable:     PathBuf,
-	/// The virtual or conda environment's name (`.venv`, `base`), if any.
+	/// Where the kernel runs.
+	#[serde(flatten)]
+	pub origin:         KernelOrigin,
+	/// The virtual or conda environment's name (`.venv`, `base`), or remote
+	/// server display label, if any.
 	pub env_name:       Option<String>,
 	/// The notebook's `metadata.language_info`.
 	pub language_info:  Map<String, Value>,
-	/// The kernel's process id.
-	pub pid:            u32,
 }
 
 impl Info {
 	/// `Python 3.14.7 · .venv` for the status chip.
 	pub fn label(&self) -> String {
 		label(&self.implementation, &self.version, self.env_name.as_deref())
+	}
+
+	/// The local/host process id, or `None` for a remote Jupyter kernel.
+	pub const fn pid(&self) -> Option<u32> {
+		match self.origin {
+			KernelOrigin::Process { pid, .. } => Some(pid),
+			KernelOrigin::Server { .. } => None,
+		}
+	}
+
+	/// The interpreter's `sys.executable` path, or `None` for a remote Jupyter
+	/// kernel.
+	pub fn executable(&self) -> Option<&Path> {
+		match &self.origin {
+			KernelOrigin::Process { executable, .. } => Some(executable),
+			KernelOrigin::Server { .. } => None,
+		}
+	}
+
+	/// The remote Jupyter Server base URL, or `None` for a process kernel.
+	pub fn server_url(&self) -> Option<&str> {
+		match &self.origin {
+			KernelOrigin::Process { .. } => None,
+			KernelOrigin::Server { url } => Some(url),
+		}
+	}
+
+	/// A human-readable kernel location: executable path for process kernels,
+	/// or server URL for remote Jupyter kernels.
+	pub fn location(&self) -> Cow<'_, str> {
+		match &self.origin {
+			KernelOrigin::Process { executable, .. } => executable.to_string_lossy(),
+			KernelOrigin::Server { url } => Cow::Borrowed(url),
+		}
 	}
 }
 
@@ -956,11 +1014,44 @@ mod tests {
 		Info {
 			version:        "3.14.7".to_owned(),
 			implementation: "CPython".to_owned(),
-			executable:     PathBuf::from("/usr/bin/python3"),
+			origin:         KernelOrigin::Process {
+				executable: PathBuf::from("/usr/bin/python3"),
+				pid:        42,
+			},
 			env_name:       Some(".venv".to_owned()),
 			language_info:  Map::new(),
-			pid:            42,
 		}
+	}
+
+	#[test]
+	fn info_kernel_origin_serde_round_trips() {
+		let process = info();
+		assert_eq!(process.pid(), Some(42));
+		assert_eq!(process.executable(), Some(Path::new("/usr/bin/python3")));
+		assert_eq!(process.server_url(), None);
+		assert_eq!(process.location(), "/usr/bin/python3");
+		round_trip(&process);
+		let process_json = serde_json::to_value(&process).unwrap();
+		assert_eq!(process_json["executable"], "/usr/bin/python3");
+		assert_eq!(process_json["pid"], 42);
+		assert!(process_json.get("url").is_none());
+
+		let server = Info {
+			version:        "3.12.5".to_owned(),
+			implementation: "ipython".to_owned(),
+			origin:         KernelOrigin::Server { url: "https://jupyter.example.com".to_owned() },
+			env_name:       Some("jupyter.example.com".to_owned()),
+			language_info:  Map::new(),
+		};
+		assert_eq!(server.pid(), None);
+		assert_eq!(server.executable(), None);
+		assert_eq!(server.server_url(), Some("https://jupyter.example.com"));
+		assert_eq!(server.location(), "https://jupyter.example.com");
+		round_trip(&server);
+		let server_json = serde_json::to_value(&server).unwrap();
+		assert_eq!(server_json["url"], "https://jupyter.example.com");
+		assert!(server_json.get("pid").is_none());
+		assert!(server_json.get("executable").is_none());
 	}
 
 	fn round_trip<T: Serialize + DeserializeOwned + PartialEq + std::fmt::Debug>(value: &T) {

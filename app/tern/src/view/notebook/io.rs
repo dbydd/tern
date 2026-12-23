@@ -1668,7 +1668,7 @@ fn answer(app: &mut Tern, ask: Ask, result: &DialogResult) {
 #[cfg(test)]
 mod tests {
 	use serde_json::json;
-	use stencil_notebook::kernel::{Info, JupyterTarget};
+	use stencil_notebook::kernel::{Info, JupyterTarget, KernelOrigin};
 
 	use super::*;
 	use crate::{
@@ -1723,10 +1723,9 @@ mod tests {
 		view.kernel.info = Some(Info {
 			version:        String::from("1.10.2"),
 			implementation: String::from("Julia"),
-			executable:     PathBuf::from("remote"),
+			origin:         KernelOrigin::Server { url: String::from("https://jupyter.example.com") },
 			env_name:       None,
 			language_info:  julia_lang,
-			pid:            0,
 		});
 
 		let saved = notebook_of(&app, id).expect("notebook_of");
@@ -1755,10 +1754,12 @@ mod tests {
 		view.kernel.info = Some(Info {
 			version:        String::from("3.12.0"),
 			implementation: String::from("CPython"),
-			executable:     PathBuf::from("/usr/bin/python3"),
+			origin:         KernelOrigin::Process {
+				executable: PathBuf::from("/usr/bin/python3"),
+				pid:        42,
+			},
 			env_name:       None,
 			language_info:  py_lang,
-			pid:            0,
 		});
 
 		let back_to_py = notebook_of(&app, id).expect("notebook_of back to python");

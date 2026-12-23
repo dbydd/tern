@@ -373,10 +373,11 @@ mod tests {
 		runner.info = Some(stencil_notebook::kernel::Info {
 			version:        String::from("3.12.0"),
 			implementation: String::from("CPython"),
-			executable:     std::path::PathBuf::from("remote"),
+			origin:         stencil_notebook::kernel::KernelOrigin::Server {
+				url: String::from("https://gpu.example.com:8888/user/alice"),
+			},
 			env_name:       None,
 			language_info:  serde_json::Map::new(),
-			pid:            0,
 		});
 
 		let (_, label, title) = runner.chip();
@@ -396,7 +397,7 @@ mod tests {
 	}
 
 	#[test]
-	fn variables_stamp_invalidates_on_epoch_change_with_pid_zero() {
+	fn variables_stamp_invalidates_on_epoch_change_without_pid() {
 		let mut app = Tern::new(crate::session::Session::new(
 			crate::settings::Settings::default(),
 			std::path::PathBuf::from("/tmp"),
@@ -414,10 +415,11 @@ mod tests {
 		let info = stencil_notebook::kernel::Info {
 			version:        String::from("3.12.0"),
 			implementation: String::from("CPython"),
-			executable:     std::path::PathBuf::from("remote"),
+			origin:         stencil_notebook::kernel::KernelOrigin::Server {
+				url: String::from("https://jupyter.example.com"),
+			},
 			env_name:       None,
 			language_info:  serde_json::Map::new(),
-			pid:            0,
 		};
 		let view = app
 			.stage
@@ -430,7 +432,7 @@ mod tests {
 		view.kernel.shutdown();
 		view.kernel.info = Some(info);
 		let after = super::super::variables::stamp(view).expect("stamp after shutdown");
-		assert_ne!(before, after, "epoch change must invalidate stamp even with pid == 0");
+		assert_ne!(before, after, "epoch change must invalidate stamp even when pid is None");
 	}
 
 	#[test]

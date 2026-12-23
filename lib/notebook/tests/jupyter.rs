@@ -19,7 +19,7 @@ use stencil_notebook::{
 	MimeBundle, Output, Stream,
 	kernel::{
 		Completion, Completions, Done, Engine, Error, Event, Execute, JupyterKernel, JupyterSpec,
-		JupyterTarget, Status, Variable, restart_remote,
+		JupyterTarget, KernelOrigin, Status, Variable, restart_remote,
 	},
 };
 use stencil_thread::{Qos, Wake};
@@ -1075,6 +1075,10 @@ fn connect_execute_rich_outputs_and_all_reply_orders() {
 	let info = session.kernel.info().expect("info available after Ready");
 	assert_eq!(info.implementation, "ipython");
 	assert_eq!(info.version, "3.12.5");
+	assert_eq!(info.pid(), None);
+	assert_eq!(info.executable(), None);
+	assert_eq!(info.server_url(), Some(server.url.as_str()));
+	assert_eq!(info.origin, KernelOrigin::Server { url: server.url.clone() });
 	assert_eq!(server.state.ws_auth_headers.lock().as_slice(), &[Some(format!(
 		"token {SECRET_TOKEN}"
 	))]);

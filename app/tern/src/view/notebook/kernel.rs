@@ -385,7 +385,7 @@ impl Runner {
 			state = stencil_i18n::Arg::display(&state)
 		);
 		if let Some(info) = &self.info {
-			let _ = write!(title, "\n{}", info.executable.display());
+			let _ = write!(title, "\n{}", info.location());
 		}
 		if let Some(why) = &self.dead {
 			let _ = write!(title, "\n{why}");
@@ -411,7 +411,7 @@ impl Runner {
 			"version": self.info.as_ref().map(|i| i.version.clone()),
 			"implementation": self.info.as_ref().map(|i| i.implementation.clone()),
 			"env": self.info.as_ref().and_then(|i| i.env_name.clone()),
-			"pid": self.info.as_ref().map(|i| i.pid).filter(|&p| p != 0),
+			"pid": self.info.as_ref().and_then(Info::pid),
 			"waiting": self.waiting.len(),
 			"running": self.requests.len(),
 			"input": self.input.as_ref().map(|i| json!({ "prompt": i.prompt, "password": i.password })),
@@ -1127,7 +1127,12 @@ pub fn poll(app: &mut Tern, id: u64) -> bool {
 					landed = true;
 					match result {
 						Ok(running) => {
-							tracing::info!(id, pid = ?running.info.as_ref().map(|i| i.pid), python = %running.python, "notebook kernel started on its host");
+							tracing::info!(
+								id,
+								pid = ?running.info.as_ref().and_then(Info::pid),
+								python = %running.python,
+								"notebook kernel started on its host"
+							);
 							adopt(&mut view.kernel, &running, host);
 							started_now = true;
 						},
@@ -1343,7 +1348,7 @@ fn apply(view: &mut super::NotebookView, event: KernelEvent, record: bool) -> Op
 	let model = view.model.as_mut();
 	match event {
 		KernelEvent::Ready(info) => {
-			tracing::debug!(version = %info.version, pid = info.pid, "kernel ready");
+			tracing::debug!(version = %info.version, pid = ?info.pid(), "kernel ready");
 			runner.info = Some(info);
 		},
 		KernelEvent::Status(status) => {
@@ -2068,7 +2073,7 @@ fn choose(app: &mut Tern, id: u64) {
 mod tests {
 	use std::path::PathBuf;
 
-	use stencil_notebook::Notebook;
+	use stencil_notebook::{Notebook, kernel::KernelOrigin};
 
 	use super::*;
 	use crate::{
@@ -2172,10 +2177,9 @@ mod tests {
 		Info {
 			version:        String::from("3.12.0"),
 			implementation: String::from("CPython"),
-			executable:     PathBuf::from("remote"),
+			origin:         KernelOrigin::Server { url: String::from("https://jupyter.example.com") },
 			env_name:       None,
 			language_info:  serde_json::Map::new(),
-			pid:            0,
 		}
 	}
 

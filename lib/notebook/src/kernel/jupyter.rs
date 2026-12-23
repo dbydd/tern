@@ -3,7 +3,6 @@
 
 use std::{
 	collections::{HashMap, VecDeque},
-	path::PathBuf,
 	sync::{
 		Arc,
 		atomic::{AtomicBool, AtomicU64, Ordering},
@@ -15,7 +14,7 @@ use http::header::{AUTHORIZATION, HeaderValue};
 use jiff::Timestamp;
 use parking_lot::Mutex;
 use rustls::pki_types::ServerName;
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use stencil_thread::{Qos, Wake};
 use tokio::{
 	io::{AsyncRead, AsyncWrite},
@@ -27,8 +26,10 @@ use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 use url::{Host, Url};
 
 use super::{
-	Completion, Completions, Done, Driver, Engine, Error, Event, Execute, Info, JupyterTarget,
-	Request, RequestId, Status, Variable, validate_kernel_id_str,
+	Completions, Done, Driver, Engine, Error, Event, Execute, Info, JupyterTarget, Request,
+	RequestId, Status, Variable,
+	jupyter_wire::{self, IncomingEnvelope},
+	validate_kernel_id_str,
 };
 use crate::nbformat::{MimeBundle, Output, Stream};
 
@@ -58,14 +59,6 @@ const MAX_WS_PAYLOAD: usize = 64 * 1024 * 1024;
 /// Maximum characters of a sanitized JSON error message echoed in
 /// [`Error::Remote`].
 const MAX_ERROR_MESSAGE: usize = 200;
-/// Jupyter messaging protocol version spoken by this client.
-const PROTOCOL_VERSION: &str = "5.3";
-/// `user_expressions` key used for side-effect-free variable inspection.
-const VARS_EXPR_KEY: &str = "__stencil_vars";
-
-/// Single-expression Python variable collector evaluated via
-/// `user_expressions` without mutating `globals()` or emitting stdout.
-const VARS_EXPR: &str = r#"(lambda _ns: (lambda _d: (exec("import inspect, json, reprlib, types\n_skip = (types.ModuleType, types.FunctionType, types.BuiltinFunctionType, types.MethodType, type)\n_ignore = {'In', 'Out', 'get_ipython', 'exit', 'quit', 'open'}\n_repr = reprlib.Repr()\n_repr.maxstring = _repr.maxother = 200\n_repr.maxlist = _repr.maxtuple = _repr.maxdict = _repr.maxset = 20\ndef _size(_v):\n    try:\n        if inspect.getattr_static(type(_v), 'shape', None) is not None:\n            _s = _v.shape\n            if isinstance(_s, tuple):\n                return ' × '.join(str(_n) for _n in _s) if _s else '()'\n    except Exception:\n        pass\n    if hasattr(type(_v), '__len__') and not isinstance(_v, type):\n        try:\n            return str(len(_v))\n        except Exception:\n            return None\n    return None\ndef _summary(_v):\n    try:\n        if isinstance(_v, (str, bytes, list, tuple, dict, set, frozenset, int, float, complex)):\n            _t = _repr.repr(_v)\n        else:\n            _t = repr(_v)\n    except Exception as _e:\n        return '<repr failed: %s>' % _e\n    _t = ' '.join(_t.split())\n    return _t[:199] + '…' if len(_t) > 200 else _t\n_out = []\nfor _k, _v in list(_ns.items()):\n    if _k.startswith('_') or _k in _ignore:\n        continue\n    if isinstance(_v, _skip) or inspect.isclass(_v):\n        continue\n    _out.append({'name': _k, 'kind': type(_v).__name__, 'size': _size(_v), 'summary': _summary(_v)})\n_out.sort(key=lambda _x: (_x['name'].lower(), _x['name']))\n_res.append(type('_StencilVars', (), {'_repr_json_': lambda self, _o=_out: _o, '__repr__': lambda self, _s=json.dumps(_out): _s})())\n", _d), _d['_res'][0])[1])({'_ns': _ns, '_res': []}))(globals())"#;
 
 /// What to connect to on a remote Jupyter Server.
 #[derive(Clone, PartialEq, Eq)]
@@ -626,14 +619,7 @@ impl JupyterKernel {
 			return;
 		}
 		let msg_id = self.shared.msg_id();
-		let payload = envelope(
-			&msg_id,
-			&self.shared.session_id,
-			"input_reply",
-			"stdin",
-			parent,
-			json!({ "value": value }),
-		);
+		let payload = jupyter_wire::input_reply(&msg_id, &self.shared.session_id, parent, value);
 		self.send_raw(OutboundMsg { msg_id: None, conn_gen: Some(conn_gen), payload });
 	}
 
@@ -655,21 +641,8 @@ impl JupyterKernel {
 						idle:      false,
 						saw_error: false,
 					});
-				let payload = envelope(
-					&msg_id,
-					&self.shared.session_id,
-					"execute_request",
-					"shell",
-					json!({}),
-					json!({
-						"code": code,
-						"silent": options.silent,
-						"store_history": options.store_history,
-						"user_expressions": {},
-						"allow_stdin": options.allow_stdin,
-						"stop_on_error": options.stop_on_error,
-					}),
-				);
+				let payload =
+					jupyter_wire::execute_request(&msg_id, &self.shared.session_id, &code, options);
 				(Some(msg_id), payload)
 			},
 			Request::Complete { id, code, cursor } => {
@@ -681,14 +654,8 @@ impl JupyterKernel {
 						request: id,
 						sent_at: std::time::Instant::now(),
 					});
-				let payload = envelope(
-					&msg_id,
-					&self.shared.session_id,
-					"complete_request",
-					"shell",
-					json!({}),
-					json!({ "code": code, "cursor_pos": cursor }),
-				);
+				let payload =
+					jupyter_wire::complete_request(&msg_id, &self.shared.session_id, &code, cursor);
 				(Some(msg_id), payload)
 			},
 			Request::Inspect { id, code, cursor, detail } => {
@@ -700,13 +667,12 @@ impl JupyterKernel {
 						request: id,
 						sent_at: std::time::Instant::now(),
 					});
-				let payload = envelope(
+				let payload = jupyter_wire::inspect_request(
 					&msg_id,
 					&self.shared.session_id,
-					"inspect_request",
-					"shell",
-					json!({}),
-					json!({ "code": code, "cursor_pos": cursor, "detail_level": detail }),
+					&code,
+					cursor,
+					detail,
 				);
 				(Some(msg_id), payload)
 			},
@@ -720,21 +686,7 @@ impl JupyterKernel {
 						variables: None,
 						idle:      false,
 					});
-				let payload = envelope(
-					&msg_id,
-					&self.shared.session_id,
-					"execute_request",
-					"shell",
-					json!({}),
-					json!({
-						"code": "",
-						"silent": true,
-						"store_history": false,
-						"user_expressions": { VARS_EXPR_KEY: VARS_EXPR },
-						"allow_stdin": false,
-						"stop_on_error": false,
-					}),
-				);
+				let payload = jupyter_wire::variables_request(&msg_id, &self.shared.session_id);
 				(Some(msg_id), payload)
 			},
 			Request::InputReply { value } => {
@@ -985,8 +937,7 @@ async fn send_kernel_info_handshake(
 ) -> Result<(), WsExit> {
 	let msg_id = shared.msg_id();
 	*shared.handshake.lock() = HandshakeState::new(msg_id.clone());
-	let payload =
-		envelope(&msg_id, &shared.session_id, "kernel_info_request", "shell", json!({}), json!({}));
+	let payload = jupyter_wire::kernel_info_request(&msg_id, &shared.session_id);
 	match ws_send_cancellable(
 		ws,
 		closed,
@@ -1386,52 +1337,23 @@ fn fail_all_pending(shared: &Shared) {
 }
 
 fn handle_incoming_text(text: &str, shared: &Shared) -> IncomingOutcome {
-	let value: Value = match serde_json::from_str(text) {
-		Ok(value) => value,
+	let envelope = match jupyter_wire::parse_incoming_text(text) {
+		Ok(Some(envelope)) => envelope,
+		Ok(None) => return IncomingOutcome::Continue,
 		Err(error) => {
 			tracing::warn!(%error, "unreadable Jupyter WebSocket message");
 			return IncomingOutcome::Continue;
 		},
 	};
-	handle_incoming_value(value, shared)
+	handle_incoming_envelope(envelope, shared)
 }
 
 fn handle_incoming_binary(payload: &[u8], shared: &Shared) -> IncomingOutcome {
-	let Some(text) = decode_binary_ws_frame(payload) else {
+	let Some(text) = jupyter_wire::decode_binary_ws_frame(payload) else {
 		tracing::warn!("unreadable Jupyter binary WebSocket frame");
 		return IncomingOutcome::Continue;
 	};
 	handle_incoming_text(&text, shared)
-}
-
-fn decode_binary_ws_frame(bytes: &[u8]) -> Option<String> {
-	if bytes.len() < 8 {
-		return None;
-	}
-	let nbufs = u32::from_be_bytes(bytes[0..4].try_into().ok()?) as usize;
-	if !(1..=1024).contains(&nbufs) {
-		return None;
-	}
-	let header_bytes = 4usize.checked_mul(1usize.checked_add(nbufs)?)?;
-	if bytes.len() < header_bytes {
-		return None;
-	}
-	let mut offsets = Vec::with_capacity(nbufs);
-	for i in 0..nbufs {
-		let start = 4 + i * 4;
-		let off = u32::from_be_bytes(bytes[start..start + 4].try_into().ok()?) as usize;
-		if off > bytes.len() || offsets.last().is_some_and(|&prev| off < prev) {
-			return None;
-		}
-		offsets.push(off);
-	}
-	if offsets[0] < header_bytes {
-		return None;
-	}
-	let end = if nbufs > 1 { offsets[1] } else { bytes.len() };
-	std::str::from_utf8(&bytes[offsets[0]..end])
-		.ok()
-		.map(str::to_owned)
 }
 
 fn finish_handshake_if_ready(hs: &mut HandshakeState) -> Option<(Info, Option<String>)> {
@@ -1453,54 +1375,27 @@ fn emit_handshake_ready(shared: &Shared, info: Info, language_name: Option<Strin
 	}
 }
 
-fn channel_matches(channel: Option<&str>, expected: &str) -> bool {
-	channel.is_none_or(|actual| actual == expected)
-}
+fn handle_incoming_envelope(mut env: IncomingEnvelope, shared: &Shared) -> IncomingOutcome {
+	let channel = env.channel.as_deref();
+	let parent_msg_id = env.parent_msg_id.as_deref();
 
-fn handle_incoming_value(mut value: Value, shared: &Shared) -> IncomingOutcome {
-	let Some(obj) = value.as_object_mut() else {
-		return IncomingOutcome::Continue;
-	};
-	let channel = obj.remove("channel").and_then(|v| match v {
-		Value::String(s) => Some(s),
-		_ => None,
-	});
-	let header = obj.remove("header");
-	let parent_header = obj.remove("parent_header");
-	let mut content = match obj.remove("content") {
-		Some(Value::Object(map)) => map,
-		_ => Map::new(),
-	};
-
-	let Some(msg_type) = header
-		.as_ref()
-		.and_then(|h| h.get("msg_type"))
-		.and_then(Value::as_str)
-		.map(str::to_owned)
-	else {
-		return IncomingOutcome::Continue;
-	};
-	let parent_msg_id = parent_header
-		.as_ref()
-		.and_then(|h| h.get("msg_id"))
-		.and_then(Value::as_str)
-		.map(str::to_owned);
-
-	match msg_type.as_str() {
+	match env.msg_type.as_str() {
 		"kernel_info_reply" => {
-			if !channel_matches(channel.as_deref(), "shell") {
+			if !jupyter_wire::channel_matches(channel, "shell") {
 				return IncomingOutcome::Continue;
 			}
-			let Some(id) = parent_msg_id.as_deref() else {
+			let Some(id) = parent_msg_id else {
 				return IncomingOutcome::Continue;
 			};
-			let status_ok = content.get("status").and_then(Value::as_str) == Some("ok");
-			let language_name = content
+			let status_ok = env.content.get("status").and_then(Value::as_str) == Some("ok");
+			let language_name = env
+				.content
 				.get("language_info")
 				.and_then(|v| v.get("name"))
 				.and_then(Value::as_str)
 				.map(str::to_owned);
-			let maybe_info = status_ok.then(|| build_info(&mut content, &shared.target));
+			let maybe_info =
+				status_ok.then(|| jupyter_wire::build_info(&mut env.content, &shared.target));
 
 			let ready = {
 				let mut hs = shared.handshake.lock();
@@ -1527,10 +1422,10 @@ fn handle_incoming_value(mut value: Value, shared: &Shared) -> IncomingOutcome {
 			*shared.language_name.lock() = language_name;
 		},
 		"status" => {
-			if !channel_matches(channel.as_deref(), "iopub") {
+			if !jupyter_wire::channel_matches(channel, "iopub") {
 				return IncomingOutcome::Continue;
 			}
-			let Some(state) = content.get("execution_state").and_then(Value::as_str) else {
+			let Some(state) = env.content.get("execution_state").and_then(Value::as_str) else {
 				return IncomingOutcome::Continue;
 			};
 			if state == "dead" {
@@ -1553,7 +1448,7 @@ fn handle_incoming_value(mut value: Value, shared: &Shared) -> IncomingOutcome {
 					drop(hs);
 					if status == Status::Idle {
 						let mut events = Vec::new();
-						if let Some(id) = parent_msg_id.as_deref() {
+						if let Some(id) = parent_msg_id {
 							let mut pending = shared.pending.lock();
 							let ready_to_finish = match pending.get_mut(id) {
 								Some(OutgoingKind::Execute { reply, idle, .. }) => {
@@ -1578,7 +1473,7 @@ fn handle_incoming_value(mut value: Value, shared: &Shared) -> IncomingOutcome {
 					}
 					return IncomingOutcome::Continue;
 				}
-				if status == Status::Idle && parent_msg_id.as_deref() == Some(hs.msg_id.as_str()) {
+				if status == Status::Idle && parent_msg_id == Some(hs.msg_id.as_str()) {
 					hs.idle = true;
 					finish_handshake_if_ready(&mut hs)
 				} else {
@@ -1591,17 +1486,18 @@ fn handle_incoming_value(mut value: Value, shared: &Shared) -> IncomingOutcome {
 			}
 		},
 		"execute_input" => {
-			if !channel_matches(channel.as_deref(), "iopub") {
+			if !jupyter_wire::channel_matches(channel, "iopub") {
 				return IncomingOutcome::Continue;
 			}
-			let Some(id) = parent_msg_id.as_deref() else {
+			let Some(id) = parent_msg_id else {
 				return IncomingOutcome::Continue;
 			};
 			let req_id = match shared.pending.lock().get(id) {
 				Some(OutgoingKind::Execute { request, .. }) => *request,
 				_ => return IncomingOutcome::Continue,
 			};
-			let count = content
+			let count = env
+				.content
 				.get("execution_count")
 				.and_then(Value::as_u64)
 				.and_then(|n| u32::try_from(n).ok())
@@ -1609,56 +1505,58 @@ fn handle_incoming_value(mut value: Value, shared: &Shared) -> IncomingOutcome {
 			shared.push(Event::Started { request: req_id, count });
 		},
 		"stream" => {
-			if !channel_matches(channel.as_deref(), "iopub") {
+			if !jupyter_wire::channel_matches(channel, "iopub") {
 				return IncomingOutcome::Continue;
 			}
-			let Some(id) = parent_msg_id.as_deref() else {
+			let Some(id) = parent_msg_id else {
 				return IncomingOutcome::Continue;
 			};
 			let req_id = match shared.pending.lock().get(id) {
 				Some(OutgoingKind::Execute { request, .. }) => *request,
 				_ => return IncomingOutcome::Continue,
 			};
-			let stream = if content.get("name").and_then(Value::as_str) == Some("stderr") {
+			let stream = if env.content.get("name").and_then(Value::as_str) == Some("stderr") {
 				Stream::Stderr
 			} else {
 				Stream::Stdout
 			};
-			let text = take_string(&mut content, "text").unwrap_or_default();
+			let text = jupyter_wire::json_string(&mut env.content, "text").unwrap_or_default();
 			shared.push(Event::Output {
 				request: req_id,
 				output:  Output::Stream { name: stream, text },
 			});
 		},
 		"display_data" => {
-			if !channel_matches(channel.as_deref(), "iopub") {
+			if !jupyter_wire::channel_matches(channel, "iopub") {
 				return IncomingOutcome::Continue;
 			}
-			let Some(id) = parent_msg_id.as_deref() else {
+			let Some(id) = parent_msg_id else {
 				return IncomingOutcome::Continue;
 			};
 			let req_id = match shared.pending.lock().get(id) {
 				Some(OutgoingKind::Execute { request, .. }) => *request,
 				_ => return IncomingOutcome::Continue,
 			};
-			let display_id = content
+			let display_id = env
+				.content
 				.get("transient")
 				.and_then(|v| v.get("display_id"))
 				.and_then(Value::as_str)
 				.filter(|s| !s.is_empty())
 				.map(str::to_owned);
-			let data = take_bundle(&mut content, "data");
-			let metadata = take_map(&mut content, "metadata");
+			let data = jupyter_wire::json_bundle(&mut env.content, "data");
+			let metadata = jupyter_wire::json_map(&mut env.content, "metadata");
 			shared.push(Event::Output {
 				request: req_id,
 				output:  Output::DisplayData { data, metadata, display_id },
 			});
 		},
 		"update_display_data" => {
-			if !channel_matches(channel.as_deref(), "iopub") {
+			if !jupyter_wire::channel_matches(channel, "iopub") {
 				return IncomingOutcome::Continue;
 			}
-			let Some(display_id) = content
+			let Some(display_id) = env
+				.content
 				.get("transient")
 				.and_then(|v| v.get("display_id"))
 				.and_then(Value::as_str)
@@ -1667,37 +1565,38 @@ fn handle_incoming_value(mut value: Value, shared: &Shared) -> IncomingOutcome {
 			else {
 				return IncomingOutcome::Continue;
 			};
-			let data = take_bundle(&mut content, "data");
-			let metadata = take_map(&mut content, "metadata");
+			let data = jupyter_wire::json_bundle(&mut env.content, "data");
+			let metadata = jupyter_wire::json_map(&mut env.content, "metadata");
 			shared.push(Event::Update { display_id, data, metadata });
 		},
 		"execute_result" => {
-			if !channel_matches(channel.as_deref(), "iopub") {
+			if !jupyter_wire::channel_matches(channel, "iopub") {
 				return IncomingOutcome::Continue;
 			}
-			let Some(id) = parent_msg_id.as_deref() else {
+			let Some(id) = parent_msg_id else {
 				return IncomingOutcome::Continue;
 			};
 			let req_id = match shared.pending.lock().get(id) {
 				Some(OutgoingKind::Execute { request, .. }) => *request,
 				_ => return IncomingOutcome::Continue,
 			};
-			let count = content
+			let count = env
+				.content
 				.get("execution_count")
 				.and_then(Value::as_u64)
 				.and_then(|n| u32::try_from(n).ok());
-			let data = take_bundle(&mut content, "data");
-			let metadata = take_map(&mut content, "metadata");
+			let data = jupyter_wire::json_bundle(&mut env.content, "data");
+			let metadata = jupyter_wire::json_map(&mut env.content, "metadata");
 			shared.push(Event::Output {
 				request: req_id,
 				output:  Output::ExecuteResult { count, data, metadata },
 			});
 		},
 		"error" => {
-			if !channel_matches(channel.as_deref(), "iopub") {
+			if !jupyter_wire::channel_matches(channel, "iopub") {
 				return IncomingOutcome::Continue;
 			}
-			let Some(id) = parent_msg_id.as_deref() else {
+			let Some(id) = parent_msg_id else {
 				return IncomingOutcome::Continue;
 			};
 			let req_id = match shared.pending.lock().get_mut(id) {
@@ -1707,61 +1606,64 @@ fn handle_incoming_value(mut value: Value, shared: &Shared) -> IncomingOutcome {
 				},
 				_ => return IncomingOutcome::Continue,
 			};
-			let output = take_error_output(&mut content);
+			let output = jupyter_wire::parse_error_output(&mut env.content);
 			shared.push(Event::Output { request: req_id, output });
 		},
 		"clear_output" => {
-			if !channel_matches(channel.as_deref(), "iopub") {
+			if !jupyter_wire::channel_matches(channel, "iopub") {
 				return IncomingOutcome::Continue;
 			}
-			let Some(id) = parent_msg_id.as_deref() else {
+			let Some(id) = parent_msg_id else {
 				return IncomingOutcome::Continue;
 			};
 			let req_id = match shared.pending.lock().get(id) {
 				Some(OutgoingKind::Execute { request, .. }) => *request,
 				_ => return IncomingOutcome::Continue,
 			};
-			let wait = content
+			let wait = env
+				.content
 				.get("wait")
 				.and_then(Value::as_bool)
 				.unwrap_or(false);
 			shared.push(Event::Clear { request: req_id, wait });
 		},
 		"input_request" => {
-			if !channel_matches(channel.as_deref(), "stdin") {
+			if !jupyter_wire::channel_matches(channel, "stdin") {
 				return IncomingOutcome::Continue;
 			}
-			let Some(id) = parent_msg_id.as_deref() else {
+			let Some(id) = parent_msg_id else {
 				return IncomingOutcome::Continue;
 			};
 			let req_id = match shared.pending.lock().get(id) {
 				Some(OutgoingKind::Execute { request, .. }) => *request,
 				_ => return IncomingOutcome::Continue,
 			};
-			if let Some(header) = header {
+			if let Some(header) = env.header {
 				let conn_gen = shared.conn_gen.load(Ordering::Acquire);
 				*shared.pending_input.lock() = Some((conn_gen, header));
 			}
-			let prompt = take_string(&mut content, "prompt").unwrap_or_default();
-			let password = content
+			let prompt = jupyter_wire::json_string(&mut env.content, "prompt").unwrap_or_default();
+			let password = env
+				.content
 				.get("password")
 				.and_then(Value::as_bool)
 				.unwrap_or(false);
 			shared.push(Event::Input { request: req_id, prompt, password });
 		},
 		"execute_reply" => {
-			if !channel_matches(channel.as_deref(), "shell") {
+			if !jupyter_wire::channel_matches(channel, "shell") {
 				return IncomingOutcome::Continue;
 			}
-			let Some(id) = parent_msg_id.as_deref() else {
+			let Some(id) = parent_msg_id else {
 				return IncomingOutcome::Continue;
 			};
-			let status = match content.get("status").and_then(Value::as_str) {
+			let status = match env.content.get("status").and_then(Value::as_str) {
 				Some("ok") => Done::Ok,
 				Some("aborted" | "abort") => Done::Aborted,
 				_ => Done::Error,
 			};
-			let count = content
+			let count = env
+				.content
 				.get("execution_count")
 				.and_then(Value::as_u64)
 				.and_then(|n| u32::try_from(n).ok());
@@ -1769,7 +1671,7 @@ fn handle_incoming_value(mut value: Value, shared: &Shared) -> IncomingOutcome {
 			let is_vars =
 				matches!(shared.pending.lock().get(id), Some(OutgoingKind::Variables { .. }));
 			if is_vars {
-				let parsed_vars = parse_user_expr_vars(&content);
+				let parsed_vars = jupyter_wire::parse_user_expr_vars(&env.content);
 				let mut pending = shared.pending.lock();
 				let Some(OutgoingKind::Variables { idle, variables, .. }) = pending.get_mut(id) else {
 					return IncomingOutcome::Continue;
@@ -1792,8 +1694,9 @@ fn handle_incoming_value(mut value: Value, shared: &Shared) -> IncomingOutcome {
 				return IncomingOutcome::Continue;
 			}
 
-			let set_next = parse_set_next_payload(&content);
-			let fallback_error = (status == Done::Error).then(|| take_error_output(&mut content));
+			let set_next = jupyter_wire::parse_execute_payloads(&env.content);
+			let fallback_error =
+				(status == Done::Error).then(|| jupyter_wire::parse_error_output(&mut env.content));
 			let exec_reply = ExecuteReply { status, count, set_next, fallback_error };
 
 			let mut pending = shared.pending.lock();
@@ -1810,10 +1713,10 @@ fn handle_incoming_value(mut value: Value, shared: &Shared) -> IncomingOutcome {
 			}
 		},
 		"complete_reply" => {
-			if !channel_matches(channel.as_deref(), "shell") {
+			if !jupyter_wire::channel_matches(channel, "shell") {
 				return IncomingOutcome::Continue;
 			}
-			let Some(id) = parent_msg_id.as_deref() else {
+			let Some(id) = parent_msg_id else {
 				return IncomingOutcome::Continue;
 			};
 			let req_id = {
@@ -1826,14 +1729,14 @@ fn handle_incoming_value(mut value: Value, shared: &Shared) -> IncomingOutcome {
 				};
 				request
 			};
-			let completions = parse_completions(&content);
+			let completions = jupyter_wire::parse_completions(&env.content);
 			shared.push(Event::Completions { request: req_id, completions });
 		},
 		"inspect_reply" => {
-			if !channel_matches(channel.as_deref(), "shell") {
+			if !jupyter_wire::channel_matches(channel, "shell") {
 				return IncomingOutcome::Continue;
 			}
-			let Some(id) = parent_msg_id.as_deref() else {
+			let Some(id) = parent_msg_id else {
 				return IncomingOutcome::Continue;
 			};
 			let req_id = {
@@ -1846,32 +1749,17 @@ fn handle_incoming_value(mut value: Value, shared: &Shared) -> IncomingOutcome {
 				};
 				request
 			};
-			let found = content
+			let found = env
+				.content
 				.get("found")
 				.and_then(Value::as_bool)
 				.unwrap_or(false);
-			let data = take_bundle(&mut content, "data");
+			let data = jupyter_wire::json_bundle(&mut env.content, "data");
 			shared.push(Event::Inspection { request: req_id, found, data });
 		},
 		_ => {},
 	}
 	IncomingOutcome::Continue
-}
-
-fn take_error_output(content: &mut Map<String, Value>) -> Output {
-	let ename = take_string(content, "ename").unwrap_or_else(|| "Error".to_owned());
-	let evalue = take_string(content, "evalue").unwrap_or_default();
-	let traceback = match content.remove("traceback") {
-		Some(Value::Array(items)) => items
-			.into_iter()
-			.filter_map(|v| match v {
-				Value::String(s) => Some(s),
-				_ => None,
-			})
-			.collect(),
-		_ => Vec::new(),
-	};
-	Output::Error { ename, evalue, traceback }
 }
 
 fn finish_entry(kind: OutgoingKind, events: &mut Vec<Event>) {
@@ -1890,243 +1778,6 @@ fn finish_entry(kind: OutgoingKind, events: &mut Vec<Event>) {
 		},
 		_ => {},
 	}
-}
-
-fn parse_set_next_payload(content: &Map<String, Value>) -> Vec<(String, bool)> {
-	let Some(payloads) = content.get("payload").and_then(Value::as_array) else {
-		return Vec::new();
-	};
-	let mut out = Vec::new();
-	for item in payloads {
-		if item.get("source").and_then(Value::as_str) == Some("set_next_input") {
-			let text = item
-				.get("text")
-				.and_then(Value::as_str)
-				.unwrap_or_default()
-				.to_owned();
-			let replace = item
-				.get("replace")
-				.and_then(Value::as_bool)
-				.unwrap_or(false);
-			out.push((text, replace));
-		}
-	}
-	out
-}
-
-fn build_info(content: &mut Map<String, Value>, target: &JupyterTarget) -> Info {
-	let language_info = take_map(content, "language_info");
-	let version = language_info
-		.get("version")
-		.and_then(Value::as_str)
-		.or_else(|| {
-			content
-				.get("implementation_version")
-				.and_then(Value::as_str)
-		})
-		.unwrap_or_default()
-		.to_owned();
-	let implementation = content
-		.get("implementation")
-		.and_then(Value::as_str)
-		.or_else(|| language_info.get("name").and_then(Value::as_str))
-		.unwrap_or("Jupyter")
-		.to_owned();
-	Info {
-		version,
-		implementation,
-		executable: PathBuf::from(target.url()),
-		env_name: Some(target.display_label()),
-		language_info,
-		pid: 0,
-	}
-}
-
-fn parse_completions(content: &Map<String, Value>) -> Completions {
-	let start = content
-		.get("cursor_start")
-		.and_then(Value::as_u64)
-		.and_then(|n| usize::try_from(n).ok())
-		.unwrap_or(0);
-	let end = content
-		.get("cursor_end")
-		.and_then(Value::as_u64)
-		.and_then(|n| usize::try_from(n).ok())
-		.unwrap_or(start);
-	let mut meta_by_text: HashMap<&str, (&str, Option<&str>)> = HashMap::new();
-	if let Some(entries) = content
-		.get("metadata")
-		.and_then(|m| m.get("_jupyter_types_experimental"))
-		.and_then(Value::as_array)
-	{
-		for entry in entries {
-			if let Some(text) = entry.get("text").and_then(Value::as_str) {
-				let kind = entry.get("type").and_then(Value::as_str).unwrap_or("");
-				let signature = entry
-					.get("signature")
-					.and_then(Value::as_str)
-					.filter(|s| !s.is_empty());
-				meta_by_text.insert(text, (kind, signature));
-			}
-		}
-	}
-	let matches = content
-		.get("matches")
-		.and_then(Value::as_array)
-		.map_or_default(|items| {
-			items
-				.iter()
-				.filter_map(Value::as_str)
-				.map(|text| {
-					let (kind, signature) = meta_by_text.get(text).copied().unwrap_or(("", None));
-					Completion {
-						text:      text.to_owned(),
-						kind:      kind.to_owned(),
-						signature: signature.map(str::to_owned),
-					}
-				})
-				.collect()
-		});
-	Completions { matches, start, end }
-}
-
-fn parse_user_expr_vars(content: &Map<String, Value>) -> Vec<Variable> {
-	let Some(entry) = content
-		.get("user_expressions")
-		.and_then(|exprs| exprs.get(VARS_EXPR_KEY))
-	else {
-		return Vec::new();
-	};
-	if entry.get("status").and_then(Value::as_str) == Some("error") {
-		return Vec::new();
-	}
-	let Some(data) = entry.get("data").and_then(Value::as_object) else {
-		return Vec::new();
-	};
-	if let Some(json_val) = data.get("application/json")
-		&& let Some(vars) = parse_vars_value(json_val)
-	{
-		return vars;
-	}
-	if let Some(raw_text) = data.get("text/plain").and_then(Value::as_str) {
-		if let Some(vars) = parse_vars_json(raw_text) {
-			return vars;
-		}
-		if let Some(unquoted) = unquote_python_str(raw_text)
-			&& let Some(vars) = parse_vars_json(&unquoted)
-		{
-			return vars;
-		}
-	}
-	Vec::new()
-}
-
-fn parse_vars_json(raw: &str) -> Option<Vec<Variable>> {
-	let value: Value = serde_json::from_str(raw).ok()?;
-	parse_vars_value(&value)
-}
-
-fn parse_vars_value(value: &Value) -> Option<Vec<Variable>> {
-	let items = value.as_array()?;
-	let mut vars = Vec::with_capacity(items.len());
-	for item in items {
-		let name = item.get("name")?.as_str()?.to_owned();
-		let kind = item
-			.get("kind")
-			.and_then(Value::as_str)
-			.unwrap_or_default()
-			.to_owned();
-		let size = item.get("size").and_then(Value::as_str).map(str::to_owned);
-		let summary = item
-			.get("summary")
-			.and_then(Value::as_str)
-			.unwrap_or_default()
-			.to_owned();
-		vars.push(Variable { name, kind, size, summary });
-	}
-	Some(vars)
-}
-
-fn unquote_python_str(raw: &str) -> Option<String> {
-	let trimmed = raw.trim();
-	let quote = trimmed.chars().next()?;
-	if !matches!(quote, '\'' | '"') || !trimmed.ends_with(quote) || trimmed.len() < 2 {
-		return None;
-	}
-	let inner = &trimmed[1..trimmed.len() - 1];
-	let mut out = String::with_capacity(inner.len());
-	let mut chars = inner.chars();
-	while let Some(ch) = chars.next() {
-		if ch != '\\' {
-			out.push(ch);
-			continue;
-		}
-		match chars.next()? {
-			'\\' => out.push('\\'),
-			'\'' => out.push('\''),
-			'"' => out.push('"'),
-			'n' => out.push('\n'),
-			'r' => out.push('\r'),
-			't' => out.push('\t'),
-			'x' => out.push(take_hex_char(&mut chars, 2)?),
-			'u' => out.push(take_hex_char(&mut chars, 4)?),
-			'U' => out.push(take_hex_char(&mut chars, 8)?),
-			other => out.push(other),
-		}
-	}
-	Some(out)
-}
-
-fn take_hex_char(chars: &mut std::str::Chars<'_>, digits: usize) -> Option<char> {
-	let mut hex = String::with_capacity(digits);
-	for _ in 0..digits {
-		hex.push(chars.next()?);
-	}
-	let code = u32::from_str_radix(&hex, 16).ok()?;
-	char::from_u32(code)
-}
-
-fn take_string(map: &mut Map<String, Value>, key: &str) -> Option<String> {
-	match map.remove(key) {
-		Some(Value::String(s)) => Some(s),
-		_ => None,
-	}
-}
-
-fn take_map(map: &mut Map<String, Value>, key: &str) -> Map<String, Value> {
-	match map.remove(key) {
-		Some(Value::Object(inner)) => inner,
-		_ => Map::new(),
-	}
-}
-
-fn take_bundle(map: &mut Map<String, Value>, key: &str) -> MimeBundle {
-	MimeBundle(take_map(map, key).into_iter().collect())
-}
-
-fn envelope(
-	msg_id: &str,
-	session_id: &str,
-	msg_type: &str,
-	channel: &str,
-	parent_header: Value,
-	content: Value,
-) -> String {
-	json!({
-		"header": {
-			"msg_id": msg_id,
-			"username": "",
-			"session": session_id,
-			"date": Timestamp::now().to_string(),
-			"msg_type": msg_type,
-			"version": PROTOCOL_VERSION,
-		},
-		"parent_header": parent_header,
-		"metadata": {},
-		"content": content,
-		"channel": channel,
-	})
-	.to_string()
 }
 
 fn new_session_id(base_url: &str, kernel_id: &str) -> String {
