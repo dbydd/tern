@@ -197,6 +197,9 @@ impl Tools {
 		if !schema.is_resolved() {
 			return Err(mlua::Error::runtime("input_schema must be self-contained"));
 		}
+		if let Some(pattern) = schema.unsupported_patterns().next() {
+			return Err(mlua::Error::runtime(format!("unsupported input_schema regex: {pattern:?}")));
+		}
 		self
 			.by_name
 			.insert(name, Tool { definition, schema, handler });
@@ -239,7 +242,8 @@ impl Tools {
 			window: job.window,
 			reply:  RefCell::new(Some(job.reply)),
 		});
-		let result = vm.call(&format!("mcp.{name}"), vm.context().budget(), |lua| {
+		let hook = format!("mcp.{name}#{}", job.pane);
+		let result = vm.call(&hook, vm.context().budget(), |lua| {
 			// Preserve explicit nulls even in object fields. A required null
 			// that passed schema validation must still be present in Lua.
 			let args = lua.to_value(&arguments)?;
@@ -255,15 +259,18 @@ impl Tools {
 			Ok(value) => {
 				call.answer(&value);
 			},
+			Err(error) if error.disabled => {
+				tracing::debug!(plugin = vm.id(), hook, "paused MCP handler skipped");
+				call.finish(Reply::Failed("Plugin handler temporarily paused for this pane".into()));
+			},
+			Err(error) if error.tripped => {
+				// The VM already logged the budget violation and the pause.
+				call.finish(Reply::Failed("Plugin handler timed out".into()));
+			},
 			Err(error) => {
 				// Leave Lua errors and paths in the host log. Only an explicit
 				// call:fail supplies a plugin-authored error to the model.
-				tracing::warn!(
-					plugin = vm.id(),
-					tool = name,
-					error = error.message,
-					"MCP handler failed"
-				);
+				tracing::warn!(plugin = vm.id(), hook, error = error.message, "MCP handler failed");
 				call.finish(Reply::Failed("Plugin handler failed".into()));
 			},
 		}

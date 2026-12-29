@@ -2,16 +2,12 @@
 //! Look up the pane and the worker on each request, as either can move or
 //! disappear between listing a tool and calling it. No Lua runs on the loop.
 
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use stencil_thread::Qos;
-use tokio::sync::Semaphore;
 
 use super::{Daemon, Note, Outbox, wire};
 use crate::daemon::mcp::{Answer, MAX_PENDING, Op, Response};
-
-/// Outstanding requests across all clients, including deferred Lua replies.
-static SLOTS: Semaphore = Semaphore::const_new(64);
 
 impl Daemon {
 	pub(super) fn mcp(&mut self, from: u64, id: u64, op: Option<Op>) {
@@ -44,7 +40,7 @@ impl Daemon {
 			return send(&tx, id, Answer::unavailable("The calling pane is no longer running"));
 		};
 		let Some(slot) = (pending.len() < MAX_PENDING)
-			.then(|| SLOTS.try_acquire().ok())
+			.then(|| Arc::clone(&self.mcp_slots).try_acquire_owned().ok())
 			.flatten()
 		else {
 			return send(&tx, id, Answer::unavailable("Too many pending plugin requests"));

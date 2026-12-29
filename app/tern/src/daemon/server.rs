@@ -488,6 +488,9 @@ struct Daemon {
 	sleep_states: HashMap<u64, (bool, bool)>,
 	/// Connections by id.
 	clients:      HashMap<u64, Client>,
+	/// Outstanding plugin requests across this daemon's connections.
+	#[cfg(desktop)]
+	mcp_slots:    Arc<tokio::sync::Semaphore>,
 	/// Waits not answered yet, oldest first.
 	waits:        Vec<Waiter>,
 	/// Window keys, their structures and whose sizes apply.
@@ -1190,6 +1193,8 @@ impl Daemon {
 			retired: HashMap::new(),
 			sleep_states: HashMap::new(),
 			clients: HashMap::new(),
+			#[cfg(desktop)]
+			mcp_slots: Arc::new(tokio::sync::Semaphore::new(64)),
 			waits: Vec::new(),
 			windows: Windows {
 				layouts:    BTreeMap::new(),

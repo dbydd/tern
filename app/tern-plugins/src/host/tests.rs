@@ -1818,7 +1818,7 @@ fn mcp_validates_before_calling_and_keeps_handlers_private() {
 local spec = { description = "Add a note", input_schema = {
     type = "object", required = { "text" }, additionalProperties = false,
     properties = { text = { ["$ref"] = "#/$defs/text" } },
-    ["$defs"] = { text = { type = "string", minLength = 1 } },
+    ["$defs"] = { text = { type = "string", minLength = 1, pattern = "^[a-z]+$" } },
 } }
 local count = 0
 tern.mcp.register("add", spec, function(args, call)
@@ -1852,8 +1852,13 @@ spec.input_schema.required = nil
 		ask("other", Request::Call { name: "add".into(), arguments: json!({}) }),
 		Reply::UnknownTool
 	);
-	for bad in [json!({}), json!({"text": ""}), json!({"text": 3}), json!({"text": "a", "pane": 42})]
-	{
+	for bad in [
+		json!({}),
+		json!({"text": ""}),
+		json!({"text": "123"}),
+		json!({"text": 3}),
+		json!({"text": "a", "pane": 42}),
+	] {
 		assert!(matches!(call(bad), Reply::Failed(_)));
 	}
 	assert_eq!(
@@ -1874,14 +1879,17 @@ spec.input_schema.required = nil
 fn mcp_rejects_invalid_or_duplicate_registrations() {
 	let tmp = tempfile::tempdir().unwrap();
 	let plugins = tmp.path().join("plugins");
-	for (id, input) in [
+	let invalid = [
 		("bad-type", "{type='array'}"),
 		("bad-properties", "{type='object', properties={'name'}}"),
 		("bad-required", "{type='object', required='name'}"),
 		("oversize", "{type='object', title=string.rep('x', 262144)}"),
 		("remote", "{type='object', ['$ref']='https://example.org/schema'}"),
 		("missing", "{type='object', ['$ref']='#undefined'}"),
-	] {
+		("lookahead", "{type='object', properties={path={pattern='^(?!.*[.][.])'}}}"),
+		("bad-key", "{type='object', patternProperties={['[']={type='string'}}}"),
+	];
+	for (id, input) in invalid {
 		plugin(
 			&plugins,
 			id,
@@ -1897,7 +1905,7 @@ fn mcp_rejects_invalid_or_duplicate_registrations() {
 	plugin(&plugins, "twice", "", &format!("{register}\n{register}"));
 	plugin(&plugins, "spaces", "", &register.replace("note", "two words"));
 	let rt = runtime(&plugins, &tmp.path().join("data"));
-	assert_eq!(rt.catalog().plugins.len(), 8);
+	assert_eq!(rt.catalog().plugins.len(), invalid.len() + 2);
 	for entry in &rt.catalog().plugins {
 		assert!(matches!(entry.status, Status::Failed(_)), "{entry:?}");
 		assert!(
@@ -1905,6 +1913,40 @@ fn mcp_rejects_invalid_or_duplicate_registrations() {
 				.is_none()
 		);
 	}
+}
+
+#[test]
+fn mcp_overrunning_a_tool_pauses_only_that_panes_calls() {
+	use mcp::{Reply, Request};
+	let tmp = tempfile::tempdir().unwrap();
+	let plugins = tmp.path().join("plugins");
+	plugin(
+		&plugins,
+		"spin",
+		"",
+		r#"
+tern.mcp.register("run", {description="Run", input_schema={type="object"}}, function(args, call)
+    if args.spin then while true do end end
+    return call.pane
+end)
+"#,
+	);
+	let rt = runtime(&plugins, &tmp.path().join("data"));
+	let run = |pane, spin: bool| {
+		let request = Request::Call { name: "run".into(), arguments: json!({"spin":spin}) };
+		rt.mcp("spin", pane, String::new(), request)
+			.unwrap()
+			.recv_timeout(Duration::from_secs(10))
+			.unwrap()
+	};
+	let Reply::Failed(timeout) = run(7, true) else {
+		panic!("spin should time out")
+	};
+	let Reply::Failed(paused) = run(7, false) else {
+		panic!("same pane should be paused")
+	};
+	assert_ne!(timeout, paused);
+	assert_eq!(run(8, false), Reply::Value(json!(8)));
 }
 
 /// Null and absent have different meanings to JSON Schema. A reply may

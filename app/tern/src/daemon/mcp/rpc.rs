@@ -12,7 +12,11 @@ use serde_json::{Value, json};
 use super::{Answer, MAX_PENDING, Op, Reply, Request, Response};
 
 const MODERN: &str = "2026-07-28";
-const LEGACY: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+const BATCHED: &str = "2025-03-26";
+const LEGACY: [&str; 4] = ["2025-11-25", "2025-06-18", BATCHED, "2024-11-05"];
+/// A tiny invalid item can produce a much larger error to buffer while
+/// another member of the batch waits for the plugin.
+const MAX_BATCH: usize = 256;
 const VERSION: &str = "io.modelcontextprotocol/protocolVersion";
 const CAPABILITIES: &str = "io.modelcontextprotocol/clientCapabilities";
 const SERVER_INFO: &str = "io.modelcontextprotocol/serverInfo";
@@ -29,6 +33,7 @@ struct Pending {
 	id:       Value,
 	modern:   bool,
 	deadline: Instant,
+	batch:    Option<u64>,
 }
 
 pub(super) struct Server<'a> {
@@ -37,11 +42,20 @@ pub(super) struct Server<'a> {
 	legacy:  Option<&'static str>,
 	last:    u64,
 	pending: BTreeMap<u64, Pending>,
+	/// Responses waiting on the other calls from the same input line.
+	batches: BTreeMap<u64, Vec<Value>>,
 }
 
 impl<'a> Server<'a> {
 	pub(super) const fn new(plugin: &'a str, block: u64) -> Self {
-		Self { plugin, block, legacy: None, last: 0, pending: BTreeMap::new() }
+		Self {
+			plugin,
+			block,
+			legacy: None,
+			last: 0,
+			pending: BTreeMap::new(),
+			batches: BTreeMap::new(),
+		}
 	}
 
 	pub(super) fn deadline(&self) -> Option<Instant> {
@@ -51,10 +65,51 @@ impl<'a> Server<'a> {
 			.map(|(_, call)| call.deadline)
 	}
 
-	pub(super) fn input(&mut self, bytes: &[u8]) -> Action {
-		let Ok(mut message) = serde_json::from_slice::<Value>(bytes) else {
-			return error(&Value::Null, -32700, "Parse error");
+	pub(super) fn input(&mut self, bytes: &[u8]) -> Vec<Action> {
+		let Ok(message) = serde_json::from_slice::<Value>(bytes) else {
+			return vec![error(&Value::Null, -32700, "Parse error")];
 		};
+		let mut actions = Vec::new();
+		if let Value::Array(items) = message {
+			if self.legacy != Some(BATCHED) || items.is_empty() {
+				return vec![error(&Value::Null, -32600, "Invalid Request")];
+			}
+			if items.len() > MAX_BATCH {
+				return vec![error(&Value::Null, -32600, "MCP batch exceeds 256 messages")];
+			}
+			// A batch only outlives this line if it allocated a ticket. Its
+			// first ticket therefore makes a unique key among live batches.
+			let batch = self.last + 1;
+			let mut replies = Vec::new();
+			for item in items {
+				match self.message(item, Some(batch)) {
+					Action::Print(reply) => replies.push(reply),
+					write @ Action::Send(..) => actions.push(write),
+					Action::None => {},
+				}
+			}
+			self.batches.insert(batch, replies);
+		} else {
+			actions.push(self.message(message, None));
+		}
+		// A cancellation can also complete a batch from an earlier line.
+		self.flush_batches(&mut actions);
+		actions
+	}
+
+	fn flush_batches(&mut self, actions: &mut Vec<Action>) {
+		self.batches.retain(|batch, replies| {
+			if self.pending.values().any(|p| p.batch == Some(*batch)) {
+				return true;
+			}
+			if !replies.is_empty() {
+				actions.push(Action::Print(Value::Array(std::mem::take(replies))));
+			}
+			false
+		});
+	}
+
+	fn message(&mut self, mut message: Value, batch: Option<u64>) -> Action {
 		let Some(method) = message
 			.get("method")
 			.and_then(Value::as_str)
@@ -140,6 +195,7 @@ impl<'a> Server<'a> {
 		self.pending.insert(self.last, Pending {
 			id: message["id"].take(),
 			modern,
+			batch,
 			deadline: Instant::now() + Duration::from_secs(35),
 		});
 		Action::Send(self.last, Op::Request {
@@ -180,12 +236,41 @@ impl<'a> Server<'a> {
 		Action::None
 	}
 
-	pub(super) fn answer(&mut self, response: Response) -> Action {
-		let Some(Pending { id, modern, .. }) = self.pending.remove(&response.id) else {
+	/// Only fail outstanding calls. Keep the handshake and ticket counter
+	/// across daemon upgrades, and never replay a possibly mutating call.
+	pub(super) fn disconnected(&mut self) -> Vec<Action> {
+		let mut actions = Vec::new();
+		while let Some((&id, _)) = self.pending.first_key_value() {
+			actions.extend(
+				self.answer(Response { id, mcp: Answer::unavailable("Tern daemon disconnected") }),
+			);
+		}
+		actions
+	}
+
+	pub(super) fn answer(&mut self, response: Response) -> Vec<Action> {
+		let Some(Pending { id, modern, batch, .. }) = self.pending.remove(&response.id) else {
 			// Cancellation raced the answer. A reused MCP id is a new ticket.
-			return Action::None;
+			return Vec::new();
 		};
-		let result = match response.mcp {
+		let action = self.reply(&id, modern, response.mcp);
+		if let Some(batch) = batch
+			&& let Action::Print(value) = action
+		{
+			self
+				.batches
+				.get_mut(&batch)
+				.expect("pending batch")
+				.push(value);
+			let mut actions = Vec::new();
+			self.flush_batches(&mut actions);
+			return actions;
+		}
+		vec![action]
+	}
+
+	fn reply(&self, id: &Value, modern: bool, answer: Answer) -> Action {
+		let result = match answer {
 			Answer::Ok(Reply::Tools(tools)) => {
 				if modern {
 					json!({"tools": tools, "ttlMs": 0, "cacheScope": "private"})
@@ -206,12 +291,12 @@ impl<'a> Server<'a> {
 			Answer::Ok(Reply::Failed(text)) => {
 				json!({"isError": true, "content": [{"type": "text", "text": text}]})
 			},
-			Answer::Ok(Reply::UnknownTool) => return error(&id, -32602, "Unknown tool"),
+			Answer::Ok(Reply::UnknownTool) => return error(id, -32602, "Unknown tool"),
 			Answer::Error { kind, message } => {
-				return error(&id, if kind == "invalid" { -32602 } else { -32000 }, &message);
+				return error(id, if kind == "invalid" { -32602 } else { -32000 }, &message);
 			},
 		};
-		self.result(&id, modern, result)
+		self.result(id, modern, result)
 	}
 
 	fn info(&self) -> Value {

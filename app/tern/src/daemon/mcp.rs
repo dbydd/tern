@@ -5,11 +5,12 @@
 
 use std::{
 	io::{self, BufRead, Read as _, Write},
+	net::Shutdown,
 	path::Path,
-	time::Duration,
+	time::{Duration, Instant},
 };
 
-use flume::Sender;
+use flume::{Receiver, Selector, Sender};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use stencil_thread::{Builder, Qos};
@@ -85,6 +86,21 @@ enum Event {
 	Oversize,
 	Eof,
 	Answer(Response),
+	Disconnected,
+}
+
+/// Each reader has its own queue. A late reply or EOF from a retired
+/// socket cannot affect the next connection.
+struct Connection {
+	stream:  transport::Stream,
+	replies: Receiver<io::Result<Event>>,
+}
+
+impl Drop for Connection {
+	fn drop(&mut self) {
+		// Wake the reader on a write failure or a response timeout.
+		let _ = self.stream.shutdown(Shutdown::Both);
+	}
 }
 
 /// A client may cancel or send another request while a tool is waiting
@@ -101,6 +117,98 @@ pub(super) fn serve(plugin: &str) -> io::Result<()> {
 	else {
 		return Err(io::Error::other("Run tern plugin mcp inside a Tern pane"));
 	};
+	let mut daemon = Some(connect(socket)?);
+	let (input, lines) = flume::bounded(4);
+	Builder::new("mcp-stdin", Qos::User).spawn(move || {
+		let mut stdin = io::stdin().lock();
+		pump(&input, || line(&mut stdin));
+	})?;
+	let mut server = rpc::Server::new(plugin, block);
+	let mut stdout = io::stdout().lock();
+	let mut lines = Some(lines);
+	while lines.is_some() || server.deadline().is_some() {
+		let event = next(lines.as_ref(), daemon.as_ref(), server.deadline())?;
+		let mut actions = match event {
+			Event::Line(bytes) => server.input(&bytes),
+			Event::Oversize => vec![rpc::error(&Value::Null, -32600, "MCP request exceeds 256 KiB")],
+			Event::Eof => {
+				lines = None;
+				continue;
+			},
+			Event::Answer(response) => server.answer(response),
+			Event::Disconnected => {
+				daemon = None;
+				server.disconnected()
+			},
+		};
+		// Flush local answers even if the daemon write for this line fails.
+		// A write may have reached the plugin. Never repeat it on a new link.
+		for action in &actions {
+			if let rpc::Action::Send(id, op) = action
+				&& let Err(error) = send(&mut daemon, socket, *id, op)
+			{
+				tracing::debug!(%error, "lost MCP daemon connection");
+				daemon = None;
+				actions.extend(server.disconnected());
+				break;
+			}
+		}
+		for action in actions {
+			if let rpc::Action::Print(response) = action {
+				serde_json::to_writer(&mut stdout, &response)?;
+				stdout.write_all(b"\n")?;
+				stdout.flush()?;
+			}
+		}
+	}
+	Ok(())
+}
+
+fn next(
+	input: Option<&Receiver<io::Result<Event>>>,
+	daemon: Option<&Connection>,
+	deadline: Option<Instant>,
+) -> io::Result<Event> {
+	// A stream of ready input must not keep a stalled call alive forever.
+	if deadline.is_some_and(|at| Instant::now() >= at) {
+		return Ok(Event::Disconnected);
+	}
+	let mut reads = Selector::new();
+	if let Some(daemon) = daemon {
+		reads = reads.recv(&daemon.replies, |reply| {
+			Ok(match reply.or_else(|_| daemon.replies.try_recv()) {
+				Ok(Ok(event)) => event,
+				_ => Event::Disconnected,
+			})
+		});
+	}
+	if let Some(input) = input {
+		// The sender can enqueue a final line and close between the
+		// selector's empty-queue and disconnected checks.
+		reads =
+			reads.recv(input, |line| line.or_else(|_| input.try_recv()).unwrap_or(Ok(Event::Eof)));
+	}
+	if let Some(deadline) = deadline {
+		reads
+			.wait_deadline(deadline)
+			.unwrap_or(Ok(Event::Disconnected))
+	} else {
+		reads.wait()
+	}
+}
+
+fn send(daemon: &mut Option<Connection>, socket: &Path, id: u64, op: &Op) -> io::Result<()> {
+	// The listening socket survives an upgrade. Reconnect on demand so a
+	// stopped daemon cannot strand a client trying to ping or close stdin.
+	let connection = match daemon {
+		Some(connection) => connection,
+		None => daemon.insert(connect(socket)?),
+	};
+	let request = serde_json::to_vec(&json!({"id": id, "mcp": op}))?;
+	wire::write_frame(&mut connection.stream, &wire::frame(&request)?)
+}
+
+fn connect(socket: &Path) -> io::Result<Connection> {
 	let mut daemon = transport::connect(socket)?;
 	daemon.set_read_timeout(Some(IO_TIMEOUT))?;
 	daemon.set_write_timeout(Some(IO_TIMEOUT))?;
@@ -114,52 +222,14 @@ pub(super) fn serve(plugin: &str) -> io::Result<()> {
 	}
 	daemon.set_read_timeout(None)?;
 	let mut reader = daemon.try_clone()?;
-	let (events, rx) = flume::bounded(4);
-	let input = events.clone();
-	Builder::new("mcp-stdin", Qos::User).spawn(move || {
-		let mut stdin = io::stdin().lock();
-		pump(&input, || line(&mut stdin));
-	})?;
+	let (events, replies) = flume::bounded(4);
 	Builder::new("mcp-replies", Qos::User).spawn(move || {
 		pump(&events, || {
 			let bytes = wire::read_frame(&mut reader)?;
 			Ok(Event::Answer(serde_json::from_slice(&bytes)?))
 		});
 	})?;
-	let mut server = rpc::Server::new(plugin, block);
-	let mut stdout = io::stdout().lock();
-	let mut eof = false;
-	loop {
-		let event = if let Some(deadline) = server.deadline() {
-			rx.recv_deadline(deadline)
-				.map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "No MCP response from Tern"))??
-		} else if eof {
-			return Ok(());
-		} else {
-			rx.recv().map_err(io::Error::other)??
-		};
-		let action = match event {
-			Event::Line(bytes) => server.input(&bytes),
-			Event::Oversize => rpc::error(&Value::Null, -32600, "MCP request exceeds 256 KiB"),
-			Event::Eof => {
-				eof = true;
-				continue;
-			},
-			Event::Answer(response) => server.answer(response),
-		};
-		match action {
-			rpc::Action::None => {},
-			rpc::Action::Print(response) => {
-				serde_json::to_writer(&mut stdout, &response)?;
-				stdout.write_all(b"\n")?;
-				stdout.flush()?;
-			},
-			rpc::Action::Send(id, op) => {
-				let request = serde_json::to_vec(&json!({"id": id, "mcp": op}))?;
-				wire::write_frame(&mut daemon, &wire::frame(&request)?)?;
-			},
-		}
-	}
+	Ok(Connection { stream: daemon, replies })
 }
 
 fn pump(events: &Sender<io::Result<Event>>, mut read: impl FnMut() -> io::Result<Event>) {

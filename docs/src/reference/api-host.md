@@ -791,9 +791,11 @@ tern.on("pane_exited", function(ev) notes[ev.pane] = nil end)
 `register(name, spec, handler)` requires a unique name of 1–128 ASCII
 letters, digits, underscores, dots or hyphens, a nonblank `description` and
 an `input_schema` with `type = "object"`. Use self-contained JSON Schema.
-Tern resolves local references and never fetches other documents. A client
-receives this schema as `inputSchema`. Arguments that fail validation return
-a tool error before the handler runs.
+Tern resolves local references and never fetches other documents. Registration
+fails if a `pattern` or `patternProperties` expression cannot compile with
+Rust's `regex` crate. Avoid lookaround and backreferences. A client receives
+the schema as `inputSchema`. Arguments that fail validation return a tool
+error before the handler runs.
 
 The handler receives the arguments as a Luau table and an `McpCall`.
 An explicit JSON `null` is `tern.json.null`, including in object fields.
@@ -809,6 +811,9 @@ become JSON text. Clients that support `structuredContent` also receive
 the object there. With the 2026-07-28 protocol this includes any JSON value.
 Use `call:fail(message)` for a tool error that the agent can act on. Tern
 keeps unexpected Lua errors in the host log and sends a generic tool error.
+If a handler exceeds the [host call budget](limits.md#vms-and-budgets), the agent
+gets a timeout error. Further calls to that tool from the same pane report a
+temporary pause. Other panes can keep using the tool.
 
 For asynchronous work, return nothing and keep `call` for a callback.
 Only the first answer counts. Both `call:reply(value)` and

@@ -159,6 +159,17 @@ impl Schema {
 		self.store.refs.iter().all(|slot| slot.target.is_some())
 	}
 
+	/// Expressions in `pattern` and `patternProperties` the regex engine
+	/// could not compile. Validation skips these, so callers requiring every
+	/// constraint to apply can reject the schema before using it.
+	pub fn unsupported_patterns(&self) -> impl Iterator<Item = &str> {
+		self
+			.store
+			.patterns
+			.iter()
+			.filter_map(|(source, re)| re.is_none().then_some(source.as_str()))
+	}
+
 	/// Adds document `doc`, retrieved from `uri`, for references to reach.
 	///
 	/// # Errors

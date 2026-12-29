@@ -210,28 +210,44 @@ fn expanded_mcp_servers(
 		.mcp_for(id)
 		.filter_map(|server| {
 			let mut server = server.expand(var);
-			if let Some(reason) = server.launch_problem() {
+			if let Err(reason) = prepare_mcp_server(&mut server, var) {
 				tracing::warn!(server = %server.name, reason, "skipping MCP server");
 				return None;
-			}
-			// An adapter can start stdio servers with a fresh environment.
-			// Pin our own command to this build and pass this pane explicitly.
-			if let McpTransport::Stdio { command, args, env } = &mut server.transport
-				&& command == "tern"
-				&& let [group, verb, plugin] = args.as_slice()
-				&& group == "plugin"
-				&& verb == "mcp"
-				&& tern_plugins::catalog::valid_id(plugin)
-			{
-				let pane = var(PANE_ENV).filter(|p| p.parse::<u64>().is_ok())?;
-				let socket = var(PANE_SOCKET_ENV).filter(|s| !s.is_empty())?;
-				crate::exe()?.clone_into(command);
-				env.insert(PANE_ENV.into(), pane);
-				env.insert(PANE_SOCKET_ENV.into(), socket);
 			}
 			Some(to_acp(server))
 		})
 		.collect()
+}
+
+/// An adapter can start stdio servers with a fresh environment. Pin our
+/// own command to this build and pass this pane explicitly.
+fn prepare_mcp_server(
+	server: &mut McpServer,
+	var: &dyn Fn(&str) -> Option<String>,
+) -> Result<(), &'static str> {
+	if let Some(reason) = server.launch_problem() {
+		return Err(reason);
+	}
+	if let McpTransport::Stdio { command, args, env } = &mut server.transport
+		&& command == "tern"
+		&& let [group, verb, plugin] = args.as_slice()
+		&& group == "plugin"
+		&& verb == "mcp"
+		&& tern_plugins::catalog::valid_id(plugin)
+	{
+		let pane = var(PANE_ENV)
+			.filter(|p| p.parse::<u64>().is_ok())
+			.ok_or("missing or invalid TERN_PANE")?;
+		let socket = var(PANE_SOCKET_ENV)
+			.filter(|s| !s.is_empty())
+			.ok_or("missing or empty TERN_PANE_SOCKET")?;
+		crate::exe()
+			.ok_or("cannot locate the Tern executable")?
+			.clone_into(command);
+		env.insert(PANE_ENV.into(), pane);
+		env.insert(PANE_SOCKET_ENV.into(), socket);
+	}
+	Ok(())
 }
 
 /// `server` as ACP's `McpServer`: environment variables and headers as
@@ -463,6 +479,15 @@ mod tests {
 		};
 		assert!(expanded_mcp_servers(&settings, "claude", &var).is_empty());
 		assert!(expanded_mcp_servers(&settings, "codex", &|_| None).is_empty());
+		for (key, value) in [(PANE_ENV, "invalid"), (PANE_SOCKET_ENV, "")] {
+			let missing = |k: &str| if k == key { Some(value.into()) } else { var(k) };
+			let mut server = settings.mcp[0].clone();
+			assert!(
+				prepare_mcp_server(&mut server, &missing)
+					.unwrap_err()
+					.contains(key)
+			);
+		}
 		let servers = expanded_mcp_servers(&settings, "codex", &var);
 		assert_eq!(
 			serde_json::to_value(servers).unwrap(),

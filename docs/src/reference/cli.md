@@ -312,8 +312,10 @@ and needs no additional executable or listening port.
 For **ACP chats**, add a stdio server in Settings › Agents › MCP servers.
 Use `tern` for the command and `plugin mcp notes` for its arguments, replacing
 `notes` with the plugin id. Tern passes the path to its own executable and
-the current pane's environment to the adapter. For example, to give just
-Codex access, include this entry in `agents.mcp` in `settings.json`.
+the current pane's environment to the adapter. If the pane id, socket or
+executable path is unavailable, Tern skips the server and logs its name and
+the reason. To give just Codex access, include this entry in `agents.mcp`
+in `settings.json`.
 
 ```json
 {
@@ -351,6 +353,12 @@ and a daemon with plugin MCP support. It uses `TERN_PANE_SOCKET` and
 Standard output carries newline-delimited JSON-RPC only, including with
 `--json`. The server supports `initialize` and per-request version negotiation
 with `server/discover`, plus `ping`, `tools/list` and `tools/call`.
+Clients that negotiate `2025-03-26` can also send [batches](limits.md#host-workers).
+
+During a daemon upgrade, the stdio session stays open. Outstanding calls
+that lose their connection fail with `-32000`. Tern reconnects for the next
+tool request and never replays a call. Check whether a change took effect
+before retrying it.
 
 ## `tern plugin test`
 

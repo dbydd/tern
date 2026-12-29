@@ -55,6 +55,7 @@ returns (an unbounded `tern.fs.read` of a FIFO) hangs its thread. See
 | `tern plugin reload` wait | 60 s | `the session daemon did not answer`, exit 124 |
 | MCP registrations | 64 tools and 256 KiB of definitions per service, 64 levels per input schema | Further or deeper registrations raise |
 | MCP stdio request | 256 KiB per line | Request rejected, reading continues at the next line |
+| MCP batch (`2025-03-26`) | 256 messages within the same line limit | A larger batch is rejected before any calls run |
 | Pending MCP operations | 16 per connection, 64 per daemon | Further requests fail while full |
 | MCP reply | 1 MiB and 64 levels of JSON, 4,096 characters for an explicit error | A larger or deeper value fails the tool call, a longer error is cut |
 | MCP tool wait | 30 s | The call fails and later replies are discarded |

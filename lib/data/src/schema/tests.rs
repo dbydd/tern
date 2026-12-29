@@ -35,6 +35,23 @@ fn key(k: &str) -> Seg {
 }
 
 #[test]
+fn unsupported_patterns_are_reported_without_discarding_other_constraints() {
+	let schema = Schema::new(
+		json!({
+			"properties": {"path": {"pattern": "^(?!x)"}},
+			"patternProperties": {"[": false, "^name$": {"pattern": "^a"}}
+		}),
+		"https://example.com/root.json",
+	)
+	.unwrap();
+	let mut unsupported: Vec<_> = schema.unsupported_patterns().collect();
+	unsupported.sort_unstable();
+	assert_eq!(unsupported, ["[", "^(?!x)"]);
+	assert!(schema.is_valid(&json!({"path": "x", "name": "abc"})));
+	assert!(!schema.is_valid(&json!({"path": "x", "name": "xyz"})));
+}
+
+#[test]
 fn schema_suite_types_enum_const() {
 	suite(&[
 		("integer", json!({"type": "integer"}), &[
