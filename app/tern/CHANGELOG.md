@@ -13,6 +13,12 @@ versions (`src/changelog.rs`).
 
 ## Unreleased
 
+### Added
+
+#### Plugins
+
+- **MCP tools**: plugins can offer tools to agent chats through `tern plugin mcp ID`, with no extra runtime to install.
+
 ## 1.0.6
 
 ### Added

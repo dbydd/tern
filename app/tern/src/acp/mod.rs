@@ -209,10 +209,25 @@ fn expanded_mcp_servers(
 	settings
 		.mcp_for(id)
 		.filter_map(|server| {
-			let server = server.expand(var);
+			let mut server = server.expand(var);
 			if let Some(reason) = server.launch_problem() {
 				tracing::warn!(server = %server.name, reason, "skipping MCP server");
 				return None;
+			}
+			// An adapter can start stdio servers with a fresh environment.
+			// Pin our own command to this build and pass this pane explicitly.
+			if let McpTransport::Stdio { command, args, env } = &mut server.transport
+				&& command == "tern"
+				&& let [group, verb, plugin] = args.as_slice()
+				&& group == "plugin"
+				&& verb == "mcp"
+				&& tern_plugins::catalog::valid_id(plugin)
+			{
+				let pane = var(PANE_ENV).filter(|p| p.parse::<u64>().is_ok())?;
+				let socket = var(PANE_SOCKET_ENV).filter(|s| !s.is_empty())?;
+				crate::exe()?.clone_into(command);
+				env.insert(PANE_ENV.into(), pane);
+				env.insert(PANE_SOCKET_ENV.into(), socket);
 			}
 			Some(to_acp(server))
 		})
@@ -430,6 +445,32 @@ mod tests {
 			.map(|server| serde_json::to_value(server).unwrap()["url"].clone())
 			.collect();
 		assert_eq!(urls, ["https://set.example.com/mcp", "https://mcp.example.com"]);
+	}
+
+	#[test]
+	fn plugin_mcp_servers_use_the_current_pane_only_for_selected_agents() {
+		use serde_json::json;
+		let server = serde_json::from_value(json!({
+			"name": "notes", "command": "tern", "args": ["plugin", "mcp", "notes"],
+			"agents": ["codex"], "env": { "TERN_PANE": "stale" }
+		}))
+		.unwrap();
+		let settings = AgentSettings { mcp: vec![server], ..AgentSettings::default() };
+		let var = |key: &str| match key {
+			PANE_ENV => Some("17".into()),
+			PANE_SOCKET_ENV => Some("/tmp/notes.sock".into()),
+			_ => None,
+		};
+		assert!(expanded_mcp_servers(&settings, "claude", &var).is_empty());
+		assert!(expanded_mcp_servers(&settings, "codex", &|_| None).is_empty());
+		let servers = expanded_mcp_servers(&settings, "codex", &var);
+		assert_eq!(
+			serde_json::to_value(servers).unwrap(),
+			json!([{
+				"name": "notes", "command": crate::exe().unwrap(), "args": ["plugin", "mcp", "notes"],
+				"env": [{"name": PANE_ENV, "value": "17"}, {"name": PANE_SOCKET_ENV, "value": "/tmp/notes.sock"}]
+			}])
+		);
 	}
 
 	#[test]

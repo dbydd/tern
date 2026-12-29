@@ -1245,7 +1245,7 @@ fn an_omp_forks_into_a_focused_block_beside_it_or_in_a_tab_that_runs_its_command
 	capture_until(&cli, omp_block, "omp up", |t| t.contains("omp-up"));
 
 	let (mut json, welcome) = JsonScript::connect(&d.socket);
-	assert_eq!(welcome["welcome"]["ops"], json!(["browser", "fork", "stencil"]), "{welcome}");
+	assert_eq!(welcome["welcome"]["ops"], json!(["browser", "fork", "stencil", "mcp"]), "{welcome}");
 	// A block running no omp has no session to fork.
 	json.send(&json!({ "id": 1, "fork": { "block": shell } }));
 	let refused = json.next();
@@ -2417,4 +2417,102 @@ fn wayland_only_native_window_replaces_stale_x11_daemon_session_env() {
 	assert!(env.contains("DISPLAY=\n"), "stale X11 DISPLAY leaked: {env}");
 	assert!(env.contains("XAUTHORITY=\n"), "stale X11 XAUTHORITY leaked: {env}");
 	assert!(env.contains("I3=\n"), "stale X11 I3SOCK leaked: {env}");
+}
+
+/// Exercise the real pipes, daemon socket and plugin worker. A third-party
+/// MCP client never needs Tern's daemon protocol or a second plugin VM.
+#[test]
+fn plugin_mcp_serves_a_live_panes_tools_and_revokes_them_on_reload() {
+	use std::{io::Write as _, process::Stdio};
+
+	use serde_json::Value;
+	let config = tempfile::tempdir().unwrap();
+	let dir = config.path().join("plugins/notes");
+	std::fs::create_dir_all(&dir).unwrap();
+	std::fs::write(
+		dir.join("plugin.toml"),
+		r#"schema = 1
+id = "notes"
+name = "Notes"
+version = "1"
+service = "service.luau"
+"#,
+	)
+	.unwrap();
+	let code = r#"
+local notes = {}
+tern.mcp.register("note", {
+    description = "Remember or read this pane's note",
+    input_schema = { type = "object", properties = { text = { type = "string" } } },
+}, function(args, call)
+    if args.text then notes[call.pane] = args.text end
+    tern.timer(1, function()
+        call:reply({ pane = call.pane, window = call.window, note = notes[call.pane] or "" })
+    end)
+end)
+"#;
+	std::fs::write(dir.join("service.luau"), code).unwrap();
+	let d = daemon_with("plugin-mcp", &[
+		("SHELL", "/bin/sh"),
+		("TERN_CONFIG_DIR", config.path().to_str().unwrap()),
+	]);
+	let (_window, _) = connect(&d.socket);
+	let mut script = Script::connect_in(&d.socket, "").unwrap();
+	let a = script.new_session("a", &Launch::default()).unwrap().block;
+	let b = script.new_session("b", &Launch::default()).unwrap().block;
+	let ask = |block: u64, args: Value| {
+		let mut child = Command::new(checkout::tern())
+			.args(["plugin", "mcp", "notes"])
+			.env("TERN_CONFIG_DIR", config.path())
+			.env("TERN_PANE_SOCKET", &d.socket)
+			.env("TERN_PANE", block.to_string())
+			.env("TERN_DAEMON_SOCKET", config.path().join("wrong.sock"))
+			.stdin(Stdio::piped())
+			.stdout(Stdio::piped())
+			.spawn()
+			.unwrap();
+		let mut input = child.stdin.take().unwrap();
+		for request in [
+			json!({"id":1,"jsonrpc":"2.0","method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}),
+			json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+			json!({"id":"list","jsonrpc":"2.0","method":"tools/list"}),
+			json!({"id":"call","jsonrpc":"2.0","method":"tools/call","params":{"name":"note","arguments":args}}),
+		] {
+			writeln!(input, "{request}").unwrap();
+		}
+		drop(input);
+		let output = child.wait_with_output().unwrap();
+		assert!(output.status.success(), "{:?}", output.status);
+		let replies: Vec<Value> = std::str::from_utf8(&output.stdout)
+			.unwrap()
+			.lines()
+			.map(|line| serde_json::from_str(line).unwrap())
+			.collect();
+		assert_eq!(replies.len(), 3, "{replies:?}");
+		assert_eq!(replies[0]["result"]["protocolVersion"], "2025-11-25");
+		let reply = |id: &str| replies.iter().find(|v| v["id"] == id).unwrap().clone();
+		(reply("list"), reply("call"))
+	};
+	let (list, first) = ask(a, json!({"text":"hello", "pane":b, "window":"invented"}));
+	assert_eq!(list["result"]["tools"][0]["name"], "note", "{list}");
+	let result = &first["result"];
+	assert_eq!(
+		result["structuredContent"],
+		json!({"pane":a, "window":"", "note":"hello"}),
+		"{first}"
+	);
+	assert_eq!(
+		serde_json::from_str::<Value>(result["content"][0]["text"].as_str().unwrap()).unwrap(),
+		result["structuredContent"]
+	);
+	assert_eq!(ask(b, json!({})).1["result"]["structuredContent"]["note"], "");
+	assert_eq!(ask(a, json!({})).1["result"]["structuredContent"]["note"], "hello");
+	assert_eq!(ask(a, json!({"text":3})).1["result"]["isError"], true);
+	std::fs::write(dir.join("service.luau"), "local notes = {}").unwrap();
+	script.reload_plugins("notes").unwrap();
+	let (list, call) = ask(a, json!({}));
+	assert_eq!(list["result"]["tools"], json!([]));
+	assert_eq!(call["error"]["code"], -32602);
+	script.close(a).unwrap();
+	assert_eq!(ask(a, json!({})).0["error"]["code"], -32000);
 }
